@@ -29,6 +29,10 @@
 //! whatever ran before it. Each step prints a line or more, starting with its name. Peak memory is the most the process had in memory during
 //! the step, pages of memory-mapped files included (Linux).
 
+#![allow(
+    clippy::multiple_crate_versions,
+    reason = "a benchmark, never published: criterion's duplicate dependencies cost only build time"
+)]
 #![expect(
     clippy::print_stdout,
     reason = "the measurements are the tool's output"
