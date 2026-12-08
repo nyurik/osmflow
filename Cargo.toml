@@ -57,8 +57,8 @@ redb = "5.0"
 regex = "1.11"
 # On Linux, for the PBF reader: `fadvise` to keep a large file from crowding the page cache, `sysinfo` for the memory
 rustix = { version = "1.1", default-features = false, features = ["fs", "std", "system"] }
-# TLS for PostgreSQL connections, with ring as ureq has it: no C toolchain beyond what ring needs for the musl targets
-rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS for PostgreSQL connections, with aws-lc-rs, the provider ureq uses, so one crypto backend is built
+rustls = { version = "0.23.31", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 # The system's trusted certificates, for `sslmode=verify-full` without `sslrootcert`
 rustls-native-certs = "0.8"
 # Already built for tracing-subscriber's JSON logs; the CLI writes JSON strings with it
