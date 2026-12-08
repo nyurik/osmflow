@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.2](https://github.com/nyurik/osmflow/compare/osmflow-sync-v0.16.1...osmflow-sync-v0.16.2) - 2026-12-08
+
+### Fixed
+
+- *(sync)* use aws-lc-rs for TLS, as rustls deprecated ring's provider ([#81](https://github.com/nyurik/osmflow/pull/81))
+
 ## [0.16.1](https://github.com/nyurik/osmflow/compare/osmflow-sync-v0.16.0...osmflow-sync-v0.16.1) - 2026-11-21
 
 ### Added

@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "osmflow-cli"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1381,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "osmflow-sync"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",
