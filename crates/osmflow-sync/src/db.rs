@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use osmflow::Timestamp;
 use osmflow::osc::Replication;
 use osmflow_state::check_stream;
-use osmflow_state::varint::unpack_ids;
+use osmflow_state::ids::unpack_ids;
 use postgres::types::{FromSql, Type};
 use postgres::{CopyInWriter, GenericClient};
 
@@ -154,7 +154,9 @@ pub struct NodeIds(pub Vec<i64>);
 impl<'a> FromSql<'a> for NodeIds {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
         if *ty == Type::BYTEA {
-            Ok(Self(unpack_ids(raw)))
+            Ok(Self(
+                unpack_ids(raw).ok_or("a damaged list of packed node IDs")?,
+            ))
         } else {
             Vec::from_sql(ty, raw).map(Self)
         }
@@ -208,7 +210,6 @@ impl DbState {
     /// Checks that `replication` is the database's stream, as [`osmflow_state::check_stream`] does.
     pub(crate) fn check_stream(&self, replication: &Replication) -> Result<(), SyncError> {
         Ok(check_stream(
-            "the database's",
             self.url.as_deref(),
             self.sequence.cast_unsigned(),
             self.timestamp,

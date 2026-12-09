@@ -8,7 +8,7 @@ use osmflow::osc::{self, Action, Change, Object, Replication, State, StateSource
 use osmflow::{Location, Timestamp};
 use tracing::warn;
 
-use crate::{Pair, StateError, Stop, StopReason};
+use crate::{Pair, StateStoreError, Stop, StopReason};
 
 /// How to update.
 #[derive(Debug, Clone)]
@@ -40,7 +40,7 @@ pub struct UpdateStats {
     pub batches: u64,
     /// Diffs read.
     pub diffs: u64,
-    /// Rows written or deleted: the objects of the merged diffs.
+    /// Objects changed: those of the merged diffs, nodes, ways and relations, deleted ones too.
     pub rows: u64,
     /// Ways whose geometry changed only because their nodes did.
     pub moved_ways: u64,
@@ -86,7 +86,7 @@ pub struct Changes {
 
 impl Changes {
     /// Adds the changes of a diff, which replace those of the same objects added before.
-    pub fn add(&mut self, changes: Vec<Change>) {
+    pub(crate) fn add(&mut self, changes: Vec<Change>) {
         for c in changes {
             let deleted = c.action == Action::Delete;
             match c.object {
@@ -126,7 +126,7 @@ impl Changes {
 
     /// Each changed node's new location, or none if it was deleted, in ID order. Nodes with negative IDs, which only
     /// editors' files have, are left out.
-    pub fn locations(&self) -> impl Iterator<Item = (u64, Option<Location>)> + '_ {
+    pub(crate) fn locations(&self) -> impl Iterator<Item = (u64, Option<Location>)> + '_ {
         self.nodes.iter().filter_map(|(&id, e)| {
             Some((
                 u64::try_from(id).ok()?,
@@ -161,7 +161,7 @@ pub fn batch_end(next: u64, latest: u64, max_diffs: u64) -> u64 {
 pub fn read_diffs(
     replication: &Replication,
     sequences: RangeInclusive<u64>,
-) -> Result<(Changes, Option<State>), StateError> {
+) -> Result<(Changes, Option<State>), StateStoreError> {
     let mut changes = Changes::default();
     let mut last = None;
     for diff in replication.diffs(sequences)? {
@@ -174,7 +174,7 @@ pub fn read_diffs(
 
 /// A node's change of location in a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Moved {
+pub(crate) struct Moved {
     /// The node's ID.
     pub id: u64,
     /// Its location before, none if it was not stored.
@@ -184,7 +184,7 @@ pub struct Moved {
 }
 
 /// The nodes of `changes` whose location differs from `store`'s: moved, added or deleted, in ID order.
-pub fn moved_nodes(store: &impl NodeRead, changes: &Changes) -> Vec<Moved> {
+pub(crate) fn moved_nodes(store: &impl NodeRead, changes: &Changes) -> Vec<Moved> {
     let mut reader = store.reader();
     changes
         .locations()
@@ -199,11 +199,11 @@ pub fn moved_nodes(store: &impl NodeRead, changes: &Changes) -> Vec<Moved> {
 ///
 /// # Errors
 /// If the store refuses it, as for an ID or a location it cannot hold.
-pub fn put_location(
+pub(crate) fn put_location(
     store: &mut impl NodeStore,
     id: u64,
     loc: Option<Location>,
-) -> Result<(), StateError> {
+) -> Result<(), StateStoreError> {
     match loc {
         Some(loc) => store.set(id, loc)?,
         None => store.remove(id)?,
@@ -219,7 +219,7 @@ pub fn put_location(
 pub fn set_locations(
     store: &mut impl NodeStore,
     changes: &Changes,
-) -> Result<Vec<u64>, StateError> {
+) -> Result<Vec<u64>, StateStoreError> {
     let moved = moved_nodes(store, changes);
     for m in &moved {
         put_location(store, m.id, m.new)?;
@@ -234,46 +234,45 @@ pub fn way_pairs(id: i64, nodes: &[i64]) -> impl Iterator<Item = Pair> + '_ {
         .filter_map(move |&n| Some((u64::try_from(n).ok()?, id.cast_unsigned())))
 }
 
-/// Checks that `replication` is the stream of data that is at `sequence`, whose state has `time` and which was made
-/// from the stream at `url`: its diff at `sequence` has that time. `owner` names the data in the messages, as `the
-/// database's`. A stream without that diff's state, such as a directory of only the diffs after it, cannot be
-/// checked: a warning, unless the stream ends before it.
+/// Checks that `replication` is the stream of the data that is at `sequence`, whose state has `time` and which was made
+/// from the stream at `url`: its diff at `sequence` has that time. A stream without that diff's state, such as a
+/// directory of only the diffs after it, cannot be checked: a warning, unless the stream ends before it.
 ///
 /// # Errors
 /// If the stream ends before `sequence`, or has another time at it, so it is not the data's stream; or its state
 /// cannot be read.
 pub fn check_stream(
-    owner: &str,
     url: Option<&str>,
     sequence: u64,
     time: Option<Timestamp>,
     replication: &Replication,
-) -> Result<(), StateError> {
+) -> Result<(), StateStoreError> {
     let Some(time) = time else {
         return Ok(());
     };
     let Some(theirs) = replication.get(sequence)? else {
         let latest = replication.state()?.sequence;
         if latest < sequence {
-            return Err(StateError::input(format!(
-                "the replication stream ends at diff {latest}, before {owner} {sequence}: it is not {owner} stream, {}",
-                url.unwrap_or("which it does not name")
-            )));
+            return Err(StateStoreError::StreamEndsBefore {
+                latest,
+                sequence,
+                url: url.map(str::to_owned),
+            });
         }
         warn!(
-            "the replication stream has no state of diff {sequence}, {owner}, so it cannot be checked to be {owner} \
-             stream"
+            sequence,
+            "the replication stream has no state of this diff, so it cannot be checked to be the data's stream"
         );
         return Ok(());
     };
     if theirs.timestamp == time {
         Ok(())
     } else {
-        Err(StateError::input(format!(
-            "the replication stream's diff {sequence} is at {}, but {owner} is at {time}: the stream is not {owner} \
-             stream, {}",
-            theirs.timestamp,
-            url.unwrap_or("which it does not name")
-        )))
+        Err(StateStoreError::StreamTimeDiffers {
+            sequence,
+            stream: theirs.timestamp,
+            state: time,
+            url: url.map(str::to_owned),
+        })
     }
 }

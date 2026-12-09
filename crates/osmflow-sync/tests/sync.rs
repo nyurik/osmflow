@@ -91,7 +91,10 @@ fn import_update_rebuild_as(url: &str, tables: TableLayout) {
     let err = mirror
         .update(&Replication::local(&other), &until(1709, 1))
         .unwrap_err();
-    assert!(err.to_string().contains("not the database's"), "{err}");
+    assert!(
+        err.to_string().contains("not the stream of this data"),
+        "{err}"
+    );
 
     // One batch per diff, with the files of revision 1 kept
     let saved = dir.path().join("saved");
@@ -567,7 +570,7 @@ fn check_geometry(db: &mut Client, tables: TableLayout) {
                 ("00", &[0]),
                 ("02", &[1]),
                 ("01", &[-1]),
-                // Steps 100, +1, -2, +300, the bytes `varint`'s unit test expects of Rust
+                // Steps 100, +1, -2, +300, the bytes `osmflow_state::ids`'s unit test expects of Rust
                 ("c8010203d804", &[100, 101, 99, 399]),
                 // A 5-byte first ID, then small steps up and down
                 (

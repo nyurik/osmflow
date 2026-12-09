@@ -11,7 +11,8 @@ use crate::records::{
     Record, Records, RelationRecord, WayRecord, member_key, node_payload, relation_is_area,
     relation_payload, way_payload,
 };
-use crate::{Changes, Moved, Pair, way_pairs};
+use crate::update::Moved;
+use crate::{Changes, Pair, StateStoreError, way_pairs};
 
 /// What a batch's changes did to the objects that did not change themselves.
 pub(crate) struct Written {
@@ -34,6 +35,13 @@ fn member_pairs(id: u64, members: impl IntoIterator<Item = (MemberType, i64)>) -
         .collect()
 }
 
+fn damaged(table: &'static str, record: &Record) -> StateStoreError {
+    StateStoreError::Damaged {
+        table,
+        key: record.id,
+    }
+}
+
 fn sorted(mut pairs: Vec<Pair>) -> Vec<Pair> {
     pairs.sort_unstable();
     pairs.dedup();
@@ -41,14 +49,14 @@ fn sorted(mut pairs: Vec<Pair>) -> Vec<Pair> {
 }
 
 /// Writes the way, relation and tagged node records of `changes`, and changes the pair indexes to match. `tags` says
-/// whether the records keep tags and metadata, and `rules` which ways are areas.
+/// whether the records keep tags and metadata.
 pub(crate) fn write_batch(
     txn: &WriteTransaction,
     changes: &Changes,
     moved: &[Moved],
     tags: bool,
-    rules: &AreaRules,
-) -> Result<Written, redb::Error> {
+) -> Result<Written, StateStoreError> {
+    let rules = AreaRules::default();
     let moved_ways: Vec<i64> = NODE_WAYS
         .lookup(txn, moved.iter().map(|m| m.id))?
         .into_iter()
@@ -61,12 +69,12 @@ pub(crate) fn write_batch(
     // The pairs of the ways and relations before the batch, from their records
     let (mut gone, mut came) = (Vec::new(), Vec::new());
     for r in WAYS.lookup(txn, keep(changes.ways().keys()))? {
-        let way = WayRecord::decode(&r);
+        let way = WayRecord::decode(&r).ok_or(damaged("ways", &r))?;
         gone.extend(way_pairs(way.id, &way.nodes));
     }
     let (mut gone_members, mut came_members) = (Vec::new(), Vec::new());
     for r in RELATIONS.lookup(txn, keep(changes.relations().keys()))? {
-        let rel = RelationRecord::decode(&r);
+        let rel = RelationRecord::decode(&r).ok_or(damaged("relations", &r))?;
         gone_members.extend(member_pairs(
             rel.id.cast_unsigned(),
             rel.members.iter().map(|m| (m.kind, m.id)),
@@ -159,7 +167,11 @@ impl Puts {
         }
     }
 
-    fn write(&self, txn: &WriteTransaction, table: &Blocks<Records>) -> Result<(), redb::Error> {
+    fn write(
+        &self,
+        txn: &WriteTransaction,
+        table: &Blocks<Records>,
+    ) -> Result<(), StateStoreError> {
         table.put(txn, &self.puts, &self.deletes)
     }
 }

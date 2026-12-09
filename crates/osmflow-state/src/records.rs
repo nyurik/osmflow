@@ -13,10 +13,11 @@
 use std::sync::Arc;
 
 use osmflow::osc::Meta;
-use osmflow::{Info, MemberType, Timestamp};
+use osmflow::{Info, MemberType, Timestamp, varint};
 
 use crate::blocks::{BLOCK, Codec};
-use crate::varint::{pack_ids, read_varint, unpack_ids, unzigzag, varint, zigzag};
+use crate::cursor::Cursor;
+use crate::ids::{pack_ids, unpack_ids};
 
 /// Flags of a way's or relation's payload: it is an area; and its tags and metadata follow.
 const AREA: u8 = 1;
@@ -39,29 +40,27 @@ impl Codec for Records {
         record.id
     }
 
-    fn decode(block: u64, mut b: &[u8]) -> Vec<Record> {
+    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Record>> {
+        let mut b = Cursor::new(bytes);
         let mut out = Vec::new();
         let mut id = block * BLOCK;
         while !b.is_empty() {
-            id += read_varint(&mut b);
-            let len = usize::try_from(read_varint(&mut b)).map_or(b.len(), |l| l.min(b.len()));
-            let (payload, rest) = b.split_at(len);
+            id = id.checked_add(b.varint()?)?;
             out.push(Record {
                 id,
-                payload: payload.to_vec(),
+                payload: b.bytes()?.to_vec(),
             });
-            b = rest;
         }
-        out
+        Some(out)
     }
 
     fn encode(records: &[Record]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut id = records[0].id / BLOCK * BLOCK;
         for r in records {
-            varint(&mut out, r.id - id);
+            varint::write(&mut out, r.id - id);
             id = r.id;
-            varint(&mut out, r.payload.len() as u64);
+            varint::write(&mut out, r.payload.len() as u64);
             out.extend_from_slice(&r.payload);
         }
         out
@@ -144,7 +143,7 @@ pub(crate) fn meta_of(info: Option<Info<'_>>) -> Meta {
 pub(crate) type Given<'a, T> = Option<(T, &'a Meta)>;
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
-    varint(out, s.len() as u64);
+    varint::write(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
@@ -153,7 +152,7 @@ fn put_details<'a>(
     tags: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
     m: &Meta,
 ) {
-    varint(out, tags.len() as u64);
+    varint::write(out, tags.len() as u64);
     for (k, v) in tags {
         put_str(out, k);
         put_str(out, v);
@@ -173,7 +172,7 @@ fn put_details<'a>(
     );
     let signed = |out: &mut Vec<u8>, v: Option<i64>| {
         if let Some(v) = v {
-            varint(out, zigzag(v));
+            varint::write(out, varint::zigzag(v));
         }
     };
     signed(out, m.version.map(i64::from));
@@ -194,7 +193,7 @@ pub(crate) fn way_payload<'a>(
     let mut packed = Vec::new();
     pack_ids(&mut packed, nodes);
     let mut out = vec![flags(area, details.is_some())];
-    varint(&mut out, packed.len() as u64);
+    varint::write(&mut out, packed.len() as u64);
     out.extend_from_slice(&packed);
     if let Some((tags, meta)) = details {
         put_details(&mut out, tags, meta);
@@ -209,11 +208,11 @@ pub(crate) fn relation_payload<'a, 'm>(
     details: Given<'a, impl ExactSizeIterator<Item = (&'a str, &'a str)>>,
 ) -> Vec<u8> {
     let mut out = vec![flags(area, details.is_some())];
-    varint(&mut out, members.len() as u64);
+    varint::write(&mut out, members.len() as u64);
     let mut prev = 0_i64;
     for m in members {
         out.push(kind_number(m.kind));
-        varint(&mut out, zigzag(m.id.wrapping_sub(prev)));
+        varint::write(&mut out, varint::zigzag(m.id.wrapping_sub(prev)));
         prev = m.id;
         put_str(&mut out, m.role);
     }
@@ -247,123 +246,110 @@ pub(crate) fn kind_number(kind: MemberType) -> u8 {
 }
 
 /// The type in the low bits of a member index key.
-pub(crate) fn kind_of_key(key: u64) -> MemberType {
-    kind_of((key & 3) as u8)
+pub(crate) fn kind_of_key(key: u64) -> Option<MemberType> {
+    kind_of(u8::try_from(key & 3).ok()?)
 }
 
-fn kind_of(number: u8) -> MemberType {
+/// The type a number stands for; none for a number no type has.
+fn kind_of(number: u8) -> Option<MemberType> {
     match number {
-        1 => MemberType::Way,
-        2 => MemberType::Relation,
-        _ => MemberType::Node,
+        0 => Some(MemberType::Node),
+        1 => Some(MemberType::Way),
+        2 => Some(MemberType::Relation),
+        _ => None,
     }
 }
 
 /// The key of a member in the member index: its ID, and its type in the two low bits.
 pub(crate) fn member_key(kind: MemberType, id: u64) -> u64 {
+    debug_assert!(id < 1 << 62, "member ID {id} does not fit a key");
     id << 2 | u64::from(kind_number(kind))
 }
 
-/// Reads the pieces of a payload from its front.
-struct Cursor<'a>(&'a [u8]);
-
-impl<'a> Cursor<'a> {
-    fn byte(&mut self) -> u8 {
-        let (first, rest) = self.0.split_first().map_or((0, &[][..]), |(&b, r)| (b, r));
-        self.0 = rest;
-        first
+/// The details of an object, read from the cursor.
+fn details(c: &mut Cursor<'_>) -> Option<Details> {
+    let tags = (0..c.count()?)
+        .map(|_| Some((c.string()?, c.string()?)))
+        .collect::<Option<_>>()?;
+    let present = c.byte()?;
+    let has = |i: u8| present & (1 << i) != 0;
+    let mut meta = Meta::default();
+    if has(0) {
+        meta.version = Some(i32::try_from(c.signed()?).ok()?);
     }
-
-    fn varint(&mut self) -> u64 {
-        read_varint(&mut self.0)
+    if has(1) {
+        meta.timestamp = Some(Timestamp::from_millis(c.signed()?));
     }
-
-    fn signed(&mut self) -> i64 {
-        unzigzag(self.varint())
+    if has(2) {
+        meta.changeset = Some(c.signed()?);
     }
-
-    fn bytes(&mut self) -> &'a [u8] {
-        let len = usize::try_from(self.varint()).map_or(self.0.len(), |l| l.min(self.0.len()));
-        let (bytes, rest) = self.0.split_at(len);
-        self.0 = rest;
-        bytes
+    if has(3) {
+        meta.uid = Some(i32::try_from(c.signed()?).ok()?);
     }
-
-    fn string(&mut self) -> String {
-        String::from_utf8_lossy(self.bytes()).into_owned()
+    if has(4) {
+        meta.user = Some(Arc::from(c.string()?));
     }
-
-    fn details(&mut self) -> Details {
-        let tags = (0..self.varint())
-            .map(|_| (self.string(), self.string()))
-            .collect();
-        let present = self.byte();
-        let has = |i: u8| present & (1 << i) != 0;
-        let mut meta = Meta::default();
-        if has(0) {
-            meta.version = i32::try_from(self.signed()).ok();
-        }
-        if has(1) {
-            meta.timestamp = Some(Timestamp::from_millis(self.signed()));
-        }
-        if has(2) {
-            meta.changeset = Some(self.signed());
-        }
-        if has(3) {
-            meta.uid = i32::try_from(self.signed()).ok();
-        }
-        if has(4) {
-            meta.user = Some(Arc::from(self.string()));
-        }
-        Details { tags, meta }
-    }
+    Some(Details { tags, meta })
 }
 
 impl WayRecord {
-    pub(crate) fn decode(r: &Record) -> Self {
-        let mut c = Cursor(&r.payload);
-        let flags = c.byte();
-        let nodes = unpack_ids(c.bytes());
-        Self {
+    /// The way of a record; none if its payload is damaged.
+    pub(crate) fn decode(r: &Record) -> Option<Self> {
+        let mut c = Cursor::new(&r.payload);
+        let flags = c.byte()?;
+        let nodes = unpack_ids(c.bytes()?)?;
+        let details = if flags & DETAILS != 0 {
+            Some(details(&mut c)?)
+        } else {
+            None
+        };
+        Some(Self {
             id: r.id.cast_signed(),
             nodes,
             area: flags & AREA != 0,
-            details: (flags & DETAILS != 0).then(|| c.details()),
-        }
+            details,
+        })
     }
 }
 
 impl RelationRecord {
-    pub(crate) fn decode(r: &Record) -> Self {
-        let mut c = Cursor(&r.payload);
-        let flags = c.byte();
+    /// The relation of a record; none if its payload is damaged.
+    pub(crate) fn decode(r: &Record) -> Option<Self> {
+        let mut c = Cursor::new(&r.payload);
+        let flags = c.byte()?;
         let mut prev = 0_i64;
-        let members = (0..c.varint())
+        let members = (0..c.count()?)
             .map(|_| {
-                let kind = kind_of(c.byte());
-                prev = prev.wrapping_add(c.signed());
-                MemberRecord {
+                let kind = kind_of(c.byte()?)?;
+                prev = prev.wrapping_add(c.signed()?);
+                Some(MemberRecord {
                     kind,
                     id: prev,
-                    role: c.string(),
-                }
+                    role: c.string()?,
+                })
             })
-            .collect();
-        Self {
+            .collect::<Option<_>>()?;
+        let details = if flags & DETAILS != 0 {
+            Some(details(&mut c)?)
+        } else {
+            None
+        };
+        Some(Self {
             id: r.id.cast_signed(),
             members,
             area: flags & AREA != 0,
-            details: (flags & DETAILS != 0).then(|| c.details()),
-        }
+            details,
+        })
     }
 }
 
 impl NodeRecord {
-    pub(crate) fn decode(r: &Record) -> Self {
-        Self {
+    /// The node of a record; none if its payload is damaged.
+    pub(crate) fn decode(r: &Record) -> Option<Self> {
+        Some(Self {
             id: r.id.cast_signed(),
-            details: Cursor(&r.payload).details(),
-        }
+            details: details(&mut Cursor::new(&r.payload))?,
+        })
     }
 }
 
@@ -394,7 +380,7 @@ mod tests {
             id: 7,
             payload: way,
         };
-        let w = WayRecord::decode(&r);
+        let w = WayRecord::decode(&r).unwrap();
         assert_eq!(
             (w.id, w.nodes.as_slice(), w.area),
             (7, &[5, 3, 9][..], true)
@@ -419,7 +405,7 @@ mod tests {
         ];
         let none: Given<'_, Empty<(&str, &str)>> = None;
         let payload = relation_payload(false, members.iter().copied(), none);
-        let rel = RelationRecord::decode(&Record { id: 8, payload });
+        let rel = RelationRecord::decode(&Record { id: 8, payload }).unwrap();
         assert_eq!(rel.members.len(), 2);
         assert_eq!(
             (rel.members[1].kind, rel.members[1].id),
@@ -438,12 +424,33 @@ mod tests {
             },
         ];
         assert_eq!(
-            Records::decode(0, &Records::encode(&records[..1])),
-            records[..1]
+            Records::decode(0, &Records::encode(&records[..1])).as_deref(),
+            Some(&records[..1])
         );
         assert_eq!(
-            Records::decode(1, &Records::encode(&records[1..])),
-            records[1..]
+            Records::decode(1, &Records::encode(&records[1..])).as_deref(),
+            Some(&records[1..])
         );
+    }
+
+    #[test]
+    fn damaged_records_are_none() {
+        let long = Records::encode(&[Record {
+            id: 7,
+            payload: vec![1, 2, 3],
+        }]);
+        assert!(Records::decode(0, &long).is_some());
+        assert_eq!(Records::decode(0, &long[..long.len() - 1]), None, "cut off");
+        assert_eq!(Records::decode(0, &[0x80]), None);
+        let way = Record {
+            id: 1,
+            payload: vec![DETAILS, 0],
+        };
+        assert!(WayRecord::decode(&way).is_none(), "no details");
+        let rel = Record {
+            id: 1,
+            payload: vec![0, 1, 3, 0, 0],
+        };
+        assert!(RelationRecord::decode(&rel).is_none(), "no type 3");
     }
 }

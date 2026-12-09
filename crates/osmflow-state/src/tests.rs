@@ -3,17 +3,21 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::{fs, io, thread};
 
 use MemberType::{Node, Relation, Way};
+use osmflow::nodes::PagedStore;
+use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use osmflow::{Location, MemberType};
+use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
+use crate::meta::{Journal, write_journal};
 use crate::testing::{Do, Obj, node, pbf, rel, stream, way};
 use crate::{
-    Batch, ImportOpts, MemberRelation, NodeWay, Reader, ReplicationStart, Sink, State,
-    StateBuilder, StateError, StateOpts, UpdateError, UpdateOpts, WayRecord,
+    Applied, Batch, FollowOpts, ImportOpts, MemberRelation, NodeWay, Reader, ReplicationStart,
+    Sink, State, StateBuilder, StateStoreError, UpdateError, UpdateOpts, WayRecord,
 };
 
 fn old() -> Vec<Obj> {
@@ -95,20 +99,13 @@ fn new() -> Vec<Obj> {
     ]
 }
 
-fn opts(tags: bool) -> StateOpts {
-    StateOpts {
-        tags,
-        ..StateOpts::default()
-    }
-}
-
 /// Imports `objects` into `dir`, as at replication sequence 100.
 fn import(dir: &Path, objects: &[Obj], tags: bool) {
     let file = dir.join("in.osm.pbf");
     fs::create_dir_all(dir).unwrap();
     fs::write(&file, pbf(objects, None)).unwrap();
     let import = ImportOpts {
-        state: opts(tags),
+        tags,
         sequence: Some(100),
         ..ImportOpts::default()
     };
@@ -122,7 +119,9 @@ fn state_dir(dir: &Path) -> PathBuf {
 /// What a sink keeps of the batches: the ways' node lists, which each batch sets or removes.
 #[derive(Default)]
 struct Log {
-    applied: Option<u64>,
+    applied: Option<Applied>,
+    /// Whether the sink cannot tell what it has applied.
+    blind: bool,
     /// A revision to fail once.
     fail: Option<u64>,
     revisions: Vec<u64>,
@@ -146,8 +145,8 @@ struct Seen {
 impl Sink for Log {
     type Error = io::Error;
 
-    fn applied(&mut self) -> Result<Option<u64>, io::Error> {
-        Ok(self.applied)
+    fn applied(&mut self) -> Result<Option<Applied>, io::Error> {
+        Ok(self.applied.filter(|_| !self.blind))
     }
 
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
@@ -176,7 +175,10 @@ impl Sink for Log {
             locations: batch.reader.locations(&(1..=9).collect::<Vec<_>>()),
             ways: batch.reader.ways(&(10..=13).collect::<Vec<_>>()).unwrap(),
         });
-        self.applied = Some(batch.revision);
+        self.applied = Some(Applied {
+            id: batch.id,
+            revision: batch.revision,
+        });
         Ok(())
     }
 }
@@ -335,7 +337,7 @@ fn scans_split_by_range() {
 fn moved_ways_and_relations_are_exact() {
     let dir = TempDir::new().unwrap();
     import(dir.path(), &old(), true);
-    let diffs: [Vec<(Do, Obj)>; 5] = [
+    let diffs: [Vec<(Do, Obj)>; 6] = [
         // A node moves under way 11, which is a member of relation 21
         vec![(Do::Modify, node(4, 41, 41).ver(2))],
         // A node of way 10 is deleted: way 10 is moved, and so are the relations with it or the node
@@ -360,6 +362,14 @@ fn moved_ways_and_relations_are_exact() {
         ],
         // A way is deleted: it is a change, never moved, and its relation is moved
         vec![(Do::Delete, way(11, &[]).ver(2))],
+        // Only the tags of way 10 change: it is a change, and its relation counts it as a changed member
+        vec![(
+            Do::Modify,
+            way(10, &[1, 3])
+                .tag("highway", "residential")
+                .tag("lit", "yes")
+                .ver(3),
+        )],
     ];
     let replication = stream(
         &dir.path().join("diffs"),
@@ -369,19 +379,20 @@ fn moved_ways_and_relations_are_exact() {
     let mut state = State::open(state_dir(dir.path())).unwrap();
     let mut log = Log::default();
     state
-        .update(&replication, &mut log, &one_by_one(105))
+        .update(&replication, &mut log, &one_by_one(106))
         .unwrap();
     let got: Vec<_> = log
         .seen
         .iter()
         .map(|s| (&s.moved_ways[..], &s.moved_relations[..]))
         .collect();
-    let expected: [(&[i64], &[i64]); 5] = [
+    let expected: [(&[i64], &[i64]); 6] = [
         (&[11], &[21]),
         (&[10], &[20, 21]),
         (&[11], &[20, 21]),
         (&[12], &[]),
         (&[], &[21]),
+        (&[], &[20]),
     ];
     assert_eq!(got, expected);
     // Every changed node counts, untagged ones included, and deletions too
@@ -419,6 +430,26 @@ fn started(dir: &Path, tags: bool) -> (Replication, Log, State) {
     )
 }
 
+/// As [`started`], with the diffs up to `until` applied one batch each.
+fn started_until(dir: &Path, until: u64) -> (Replication, Log, State) {
+    let (replication, mut log, mut state) = started(dir, true);
+    state
+        .update(&replication, &mut log, &one_by_one(until))
+        .unwrap();
+    (replication, log, state)
+}
+
+/// Sets an entry of `meta` in the closed state in `state_files`.
+fn set_meta(state_files: &Path, key: &str, value: &[u8]) {
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_table(meta_table())
+        .unwrap()
+        .insert(key, value)
+        .unwrap();
+    txn.commit().unwrap();
+}
+
 /// The state after all of `diffs()`, and what a sink kept.
 fn complete(dir: &Path, tags: bool) -> (Dump, BTreeMap<i64, Vec<i64>>) {
     import(dir, &old(), tags);
@@ -454,10 +485,7 @@ fn a_batch_cut_short_is_finished_by_the_next_update() {
         .chain([Failure::Sink])
     {
         let dir = TempDir::new().unwrap();
-        let (replication, mut log, mut state) = started(dir.path(), true);
-        state
-            .update(&replication, &mut log, &one_by_one(101))
-            .unwrap();
+        let (replication, mut log, mut state) = started_until(dir.path(), 101);
         match failure {
             Failure::Crash(step) => state.crash_after = Some(step),
             Failure::Sink => log.fail = Some(3),
@@ -466,7 +494,7 @@ fn a_batch_cut_short_is_finished_by_the_next_update() {
             .update(&replication, &mut log, &one_by_one(103))
             .unwrap_err();
         match (failure, err) {
-            (Failure::Crash(step), UpdateError::State(StateError::Injected(at))) => {
+            (Failure::Crash(step), UpdateError::State(StateStoreError::Injected(at))) => {
                 assert_eq!(at, step);
             }
             (Failure::Sink, UpdateError::Sink(_)) => {}
@@ -474,14 +502,14 @@ fn a_batch_cut_short_is_finished_by_the_next_update() {
         }
         // The state cannot be read half way
         assert!(
-            matches!(state.reader().err(), Some(StateError::Interrupted)),
+            matches!(state.reader().err(), Some(StateStoreError::Interrupted)),
             "{failure:?}"
         );
         if let Failure::Crash(_) = failure {
             drop(state);
             state = State::open(state_dir(dir.path())).unwrap();
             assert!(
-                matches!(state.reader().err(), Some(StateError::Interrupted)),
+                matches!(state.reader().err(), Some(StateStoreError::Interrupted)),
                 "{failure:?}"
             );
         }
@@ -527,7 +555,7 @@ fn an_empty_state_is_filled_by_creations_from_a_stream() {
         sequence: 41,
         timestamp: None,
     };
-    StateBuilder::create(dir.path(), opts(true), start)
+    StateBuilder::create(dir.path(), true, start)
         .unwrap()
         .finish()
         .unwrap();
@@ -584,7 +612,7 @@ fn files_that_do_not_fit_are_refused() {
     let dir = TempDir::new().unwrap();
     assert!(matches!(
         State::open(dir.path().join("none")),
-        Err(StateError::Missing(_))
+        Err(StateStoreError::Missing(_))
     ));
     import(&dir.path().join("a"), &old(), true);
     import(&dir.path().join("b"), &new(), true);
@@ -596,5 +624,359 @@ fn files_that_do_not_fit_are_refused() {
     )
     .unwrap();
     let err = State::open(state_dir(&dir.path().join("a"))).err().unwrap();
-    assert!(matches!(err, StateError::Mismatch(_)), "{err}");
+    assert!(
+        matches!(err, StateStoreError::NodesOfOtherImport { .. }),
+        "{err}"
+    );
+}
+
+/// A sink whose `apply` reads the batch's state from several threads at once.
+struct Threads {
+    count: usize,
+    /// The reads that failed.
+    failed: usize,
+    /// The reads that succeeded.
+    done: usize,
+}
+
+impl Sink for Threads {
+    type Error = io::Error;
+
+    fn applied(&mut self) -> Result<Option<Applied>, io::Error> {
+        Ok(None)
+    }
+
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
+        let reader = batch.reader;
+        let results: Vec<[bool; 3]> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..self.count)
+                .map(|_| scope.spawn(|| read_a_lot(reader)))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        self.failed += results.iter().flatten().filter(|&&ok| !ok).count();
+        self.done += results.iter().flatten().filter(|&&ok| ok).count();
+        Ok(())
+    }
+}
+
+/// Reads ways, relations and both pair indexes many times, saying which reads worked.
+fn read_a_lot(reader: &Reader<'_>) -> Vec<[bool; 3]> {
+    (0..200)
+        .map(|_| {
+            [
+                reader.ways(&[10, 11, 12]).is_ok_and(|w| !w.is_empty()),
+                reader.relations_with(&[(Way, 10), (Node, 6)]).is_ok(),
+                reader.ways_through(&[1, 2, 3]).is_ok_and(|w| !w.is_empty()),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn the_reader_inside_apply_is_safe_from_several_threads() {
+    let dir = TempDir::new().unwrap();
+    let (replication, _, mut state) = started(dir.path(), true);
+    let mut sink = Threads {
+        count: 8,
+        failed: 0,
+        done: 0,
+    };
+    state
+        .update(&replication, &mut sink, &one_by_one(102))
+        .unwrap();
+    assert_eq!((sink.failed, sink.done), (0, 2 * 8 * 200 * 3));
+    // The reader outside `apply` too
+    let reader = state.reader().unwrap();
+    let results: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| read_a_lot(&reader)))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(results.iter().flatten().all(|&ok| ok));
+}
+
+fn meta_table() -> TableDefinition<'static, &'static str, &'static [u8]> {
+    TableDefinition::new("meta")
+}
+
+#[test]
+fn files_that_do_not_agree_on_the_revision_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let state_files = state_dir(dir.path());
+    let nodes = state_files.join("nodes.cache");
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    let at_import = dir.path().join("nodes-at-import.cache");
+    fs::copy(&nodes, &at_import).unwrap();
+    state
+        .update(&replication, &mut log, &one_by_one(102))
+        .unwrap();
+    drop(state);
+    // The node file as of the import, restored from a backup: two revisions behind
+    fs::copy(&nodes, dir.path().join("nodes-now.cache")).unwrap();
+    fs::copy(&at_import, &nodes).unwrap();
+    assert!(matches!(
+        State::open(&state_files).err(),
+        Some(StateStoreError::NodesBehind { nodes: 1, state: 3 })
+    ));
+    // Ahead of the state
+    fs::copy(dir.path().join("nodes-now.cache"), &nodes).unwrap();
+    PagedStore::open(&nodes).unwrap().commit(9).unwrap();
+    assert!(matches!(
+        State::open(&state_files).err(),
+        Some(StateStoreError::NodesAhead { nodes: 9, state: 3 })
+    ));
+    // As it was
+    fs::copy(dir.path().join("nodes-now.cache"), &nodes).unwrap();
+    State::open(&state_files).unwrap();
+}
+
+#[test]
+fn a_journal_of_another_revision_and_another_format_are_refused() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    let journal = Journal {
+        revision: 7,
+        first: 101,
+        last: 101,
+        old: Vec::new(),
+    };
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    write_journal(&db, &journal).unwrap();
+    drop(db);
+    assert!(matches!(
+        State::open(&state_files).err(),
+        Some(StateStoreError::JournalRevision {
+            journal: 7,
+            state: 1
+        })
+    ));
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    write_journal(
+        &db,
+        &Journal {
+            revision: 2,
+            ..journal
+        },
+    )
+    .unwrap();
+    drop(db);
+    State::open(&state_files).unwrap();
+
+    set_meta(&state_files, "format", &99_u64.to_le_bytes());
+    assert!(matches!(
+        State::open(&state_files).err(),
+        Some(StateStoreError::Format {
+            found: 99,
+            expected: 1
+        })
+    ));
+}
+
+#[test]
+fn damaged_values_are_errors_not_zeros() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    // A way's block cut off in the middle of a record, and a meta number of the wrong size
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_table(TableDefinition::<u64, &[u8]>::new("ways"))
+        .unwrap()
+        .insert(0, [10_u8, 200, 1].as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    set_meta(&state_files, "sequence", &[1]);
+    let err = State::open(&state_files).err().unwrap();
+    assert!(
+        matches!(err, StateStoreError::DamagedMeta { entry: "sequence" }),
+        "{err}"
+    );
+    set_meta(&state_files, "sequence", &100_u64.to_le_bytes());
+    let state = State::open(&state_files).unwrap();
+    let err = state.reader().unwrap().ways(&[10]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StateStoreError::Damaged {
+                table: "ways",
+                key: 0
+            }
+        ),
+        "{err}"
+    );
+}
+
+/// What a sink that says it is at `applied` makes of the next update.
+fn update_with(dir: &Path, applied: impl FnOnce(i64) -> Option<Applied>) -> StateStoreError {
+    let (replication, mut log, mut state) = started(dir, true);
+    log.applied = applied(state.position().unwrap().id);
+    match state.update(&replication, &mut log, &one_by_one(103)) {
+        Err(UpdateError::State(e)) => e,
+        other => panic!("{:?}", other.map(|s| s.batches)),
+    }
+}
+
+#[test]
+fn a_sink_of_another_state_or_out_of_step_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let other = update_with(&dir.path().join("a"), |id| {
+        Some(Applied {
+            id: id ^ 1,
+            revision: 1,
+        })
+    });
+    assert!(
+        matches!(other, StateStoreError::SinkOfOtherState { .. }),
+        "{other}"
+    );
+    let ahead = update_with(&dir.path().join("b"), |id| {
+        Some(Applied { id, revision: 5 })
+    });
+    assert!(
+        matches!(
+            ahead,
+            StateStoreError::SinkOutOfStep {
+                sink: 5,
+                state: 1,
+                journal: None
+            }
+        ),
+        "{ahead}"
+    );
+}
+
+#[test]
+fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() {
+    let dir = TempDir::new().unwrap();
+    let (replication, _, mut state) = started_until(dir.path(), 102);
+    let id = state.position().unwrap().id;
+    let mut behind = Log {
+        applied: Some(Applied { id, revision: 1 }),
+        ..Log::default()
+    };
+    let err = state
+        .update(&replication, &mut behind, &one_by_one(103))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            UpdateError::State(StateStoreError::SinkOutOfStep {
+                sink: 1,
+                state: 3,
+                journal: None
+            })
+        ),
+        "{err}"
+    );
+    assert_eq!(behind.revisions, Vec::<u64>::new());
+    // Nothing to do is not checked: the sink is only asked when there is work
+    let mut blind = Log {
+        blind: true,
+        applied: Some(Applied { id, revision: 1 }),
+        ..Log::default()
+    };
+    let none = state
+        .update(&replication, &mut blind, &one_by_one(102))
+        .unwrap();
+    assert_eq!(none.batches, 0);
+    state
+        .update(&replication, &mut blind, &one_by_one(103))
+        .unwrap();
+    assert_eq!(blind.revisions, [4]);
+}
+
+#[test]
+fn a_sink_that_cannot_tell_is_sent_the_batch_again_after_a_crash() {
+    for step in [3, 4, 5] {
+        let dir = TempDir::new().unwrap();
+        let (replication, mut log, mut state) = started(dir.path(), true);
+        log.blind = true;
+        state.crash_after = Some(step);
+        state
+            .update(&replication, &mut log, &one_by_one(101))
+            .unwrap_err();
+        drop(state);
+        let mut state = State::open(state_dir(dir.path())).unwrap();
+        state
+            .update(&replication, &mut log, &one_by_one(103))
+            .unwrap();
+        // A crash after the sink took revision 2 sends it again, as the sink cannot say it has it
+        let expected: &[u64] = if step == 4 { &[2, 2, 3, 4] } else { &[2, 3, 4] };
+        assert_eq!(log.revisions, expected, "step {step}");
+        assert_eq!(dump(&state), complete(&dir.path().join("whole"), true).0);
+    }
+}
+
+#[test]
+fn diffs_merged_into_one_batch_equal_an_import() {
+    for tags in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let (_, mut log, mut state) = started(dir.path(), tags);
+        let diffs: [Vec<(Do, Obj)>; 3] = [
+            vec![
+                // Deleted, then created again; created, then deleted; changed twice
+                (Do::Delete, node(5, 50, 50).ver(2)),
+                (Do::Delete, way(11, &[]).ver(2)),
+                (Do::Create, node(30, 3, 3)),
+                (Do::Create, way(30, &[1, 30]).tag("highway", "path")),
+                (Do::Modify, node(4, 41, 41).ver(2)),
+            ],
+            vec![
+                (Do::Delete, way(30, &[]).ver(2)),
+                (Do::Delete, node(30, 3, 3).ver(2)),
+                (Do::Create, way(11, &[4, 5]).tag("building", "yes").ver(3)),
+                (Do::Modify, node(4, 42, 42).ver(3)),
+            ],
+            vec![(Do::Create, node(5, 55, 55).ver(3))],
+        ];
+        let merged = stream(
+            &dir.path().join("merged"),
+            101,
+            &diffs.each_ref().map(Vec::as_slice),
+        );
+        state
+            .update(&merged, &mut log, &UpdateOpts::default())
+            .unwrap();
+        assert_eq!(log.revisions, [2], "one batch");
+        assert_eq!(log.seen[0].changed, [3, 2, 0]);
+        let mut expected: Vec<Obj> = old()
+            .into_iter()
+            .filter(|o| !matches!(o, Obj::Node { id: 4 | 5, .. } | Obj::Way { id: 11, .. }))
+            .collect();
+        expected.extend([
+            node(4, 42, 42).ver(3),
+            node(5, 55, 55).ver(3),
+            way(11, &[4, 5]).tag("building", "yes").ver(3),
+        ]);
+        import(&dir.path().join("fresh"), &expected, tags);
+        let fresh = State::open(state_dir(&dir.path().join("fresh"))).unwrap();
+        assert_eq!(dump(&state), dump(&fresh), "tags: {tags}");
+    }
+}
+
+#[test]
+fn follow_applies_what_the_stream_has_and_returns() {
+    let dir = TempDir::new().unwrap();
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    let opts = FollowOpts {
+        max_diffs: 2,
+        once: true,
+        ..FollowOpts::default()
+    };
+    let first = state.follow(&replication, &mut log, &opts).unwrap();
+    assert_eq!((first.batches, first.diffs, first.sequence), (2, 3, 103));
+    assert_eq!(log.revisions, [2, 3]);
+    let again = state.follow(&replication, &mut log, &opts).unwrap();
+    assert_eq!((again.batches, again.sequence), (0, 103));
+    assert_eq!(dump(&state), complete(&dir.path().join("whole"), true).0);
 }

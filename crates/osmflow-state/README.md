@@ -17,21 +17,30 @@ use std::io;
 
 use osmflow_state::osmflow::osc::Replication;
 use osmflow_state::{
-    Batch, ImportOpts, Sink, State, StateBuilder, StateError, UpdateError, UpdateOpts,
+    Applied, Batch, ImportOpts, Sink, State, StateBuilder, StateStoreError, UpdateError,
+    UpdateOpts,
 };
 
 /// Counts the ways a batch changes, directly or through their nodes.
-struct CountWays(u64);
+struct CountWays {
+    ways: u64,
+    done: Option<Applied>,
+}
 
 impl Sink for CountWays {
     type Error = io::Error;
 
-    fn applied(&mut self) -> Result<Option<u64>, io::Error> {
-        Ok(None)
+    fn applied(&mut self) -> Result<Option<Applied>, io::Error> {
+        Ok(self.done)
     }
 
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
-        self.0 += (batch.changes.ways().len() + batch.moved_ways.len()) as u64;
+        self.ways += (batch.changes.ways().len() + batch.moved_ways.len()) as u64;
+        // A sink with a database commits these with its changes
+        self.done = Some(Applied {
+            id: batch.id,
+            revision: batch.revision,
+        });
         Ok(())
     }
 }
@@ -42,13 +51,13 @@ fn import_and_update() -> Result<(), UpdateError<io::Error>> {
     let mut state = State::open("state")?;
     // The diffs after the extract's sequence, from the directory a replication server's files were saved in
     let replication = Replication::local("district-of-columbia-updates");
-    let mut sink = CountWays(0);
+    let mut sink = CountWays { ways: 0, done: None };
     let applied = state.update(&replication, &mut sink, &UpdateOpts::default())?;
-    println!("now at sequence {}, {} ways changed", applied.sequence, sink.0);
+    println!("now at sequence {}, {} ways changed", applied.sequence, sink.ways);
     Ok(())
 }
 
-fn read() -> Result<(), StateError> {
+fn read() -> Result<(), StateStoreError> {
     let state = State::open("state")?;
     let reader = state.reader()?;
     for way in reader.ways_through(&[1_886_651_627])? {
@@ -73,13 +82,13 @@ The tables of `state.redb`:
   stream's URL, sequence and time, whether tags are kept, and the journal of a batch in progress.
 * **`node_ways`**: the ways through each node. **`member_relations`**: the relations that have each node, way or
   relation as a member. Both are one [`PairIndex`].
-* **`ways`**: each way's node IDs and a flag byte whose bit 0 says its tags make it an area, by the
-  [`AreaRules`](https://docs.rs/osmflow/latest/osmflow/struct.AreaRules.html) of the state's options.
+* **`ways`**: each way's node IDs and a flag byte whose bit 0 says its tags make it an area, by
+  [`AreaRules::default`](https://docs.rs/osmflow/latest/osmflow/struct.AreaRules.html).
   **`relations`**: each relation's members, and the area flag, `type=multipolygon` or `type=boundary`.
 * **`tagged_nodes`**: the tags and metadata of nodes that have tags; untagged nodes are only in `nodes.cache`.
 
 IDs are grouped in blocks of 256, with one entry in a table for each block that has objects, so a billion objects are
-millions of entries. Without tags (`StateOpts::tags` off), the ways and relations keep no tags and `tagged_nodes` is
+millions of entries. Without tags (`ImportOpts::tags` off), the ways and relations keep no tags and `tagged_nodes` is
 empty; a consumer that needs geometry only is smaller and faster. With them, a way's, a relation's and a tagged node's
 tags, version, time, changeset, user ID and user name are kept. Objects with negative IDs, which only editors' files
 have, are not kept.
@@ -98,15 +107,27 @@ There is no database to referee, so an update orders its writes to recover from 
 6. `nodes.cache` is committed, stamped with the revision.
 
 The next update begins by finishing what was left. A node file behind `state.redb` (a crash between 5 and 6) takes
-the missing locations from the cached diffs. A journal (a crash or an error before 5) is run again: the old locations
-go back into the node file, and the batch is applied again, to the sink too, unless `Sink::applied` says the sink has
-it. So a sink must accept a batch twice. Until then, `State::reader` is an error. A node file of another import, or
-ahead of `state.redb`, or a format this version does not read, is an error that an import again fixes: nothing is
-rebuilt from anything else.
+the missing locations from the diffs of the last batch, which the stream must still serve. A journal (a crash or an
+error before 5) is run again: the old locations go back into the node file, and the batch is applied again, to the
+sink too, unless `Sink::applied` says the sink has it. So a sink must accept a batch twice. Until the next `update`
+finishes the batch, `State::reader` is an error (`Interrupted`).
+
+`Sink::applied` gives the identity and revision the sink committed last. The state asks once per update that has work
+or a journal, and refuses a sink that follows another state or is out of step: at the state's revision, or at the
+journal's. A sink that returns none is trusted. A node file of another import, ahead of `state.redb` or more than one
+revision behind it, a journal that is not the next revision's, or a format this version does not read, is an error
+that an import again fixes: nothing is rebuilt from anything else.
+
+`Batch::changes` has every changed object as the diffs give it, negative IDs included; the records, the pair indexes
+and the node locations leave those out. `moved_ways` and `moved_relations` are objects that are not in `changes`: a
+relation is in `moved_relations` when a member node moved, or a member way changed, was deleted or moved, so a way
+whose tags alone changed counts, though its geometry did not.
 
 Only one process opens a state at a time: `redb` and the node file lock their files. Inside the process, `Reader` is
-`Sync`, every lookup takes `&self`, and `Reader::ways_in`, `relations_in` and `tagged_nodes_in` scan an ID range, so a
-sink can split a pass over everything between threads.
+`Sync` and every lookup takes `&self`, so threads may share one, a sink's `apply` included. The `redb` reads of the
+reader inside `apply` take turns, as `redb` opens a table in a write transaction once; node location lookups do not.
+`Reader::ways_in`, `relations_in` and `tagged_nodes_in` scan an ID range, so a pass over everything can be split
+between threads.
 
 ## Filling a state
 
@@ -118,4 +139,4 @@ updates fill with the creations of the diffs of a local replication directory, w
 
 The replication position of an import, from the file's header or found from its timestamp in the stream, is
 `replication_start`. The same crate holds what `osmflow-sync` shares with it: the update loop's `Stop` and
-`FollowOpts`, `follow_with`, `Changes`, the external `sort`, and the `varint` coding.
+`FollowOpts`, `follow_with`, `Changes`, the external `sort`, the `PairIndex`, and `pack_ids`.

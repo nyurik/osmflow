@@ -5,25 +5,25 @@ use std::ops::{Bound, RangeBounds, RangeInclusive};
 use osmflow::nodes::prelude::*;
 use osmflow::nodes::{PagedReader, PagedStore};
 use osmflow::{Location, MemberType};
-use redb::{ReadTransaction, WriteTransaction};
 
-use crate::blocks::{Blocks, Codec, Scan, Snapshot};
+use crate::blocks::{Blocks, Codec, ReadSnapshot, Scan, Snapshot};
 use crate::records::{
     NodeRecord, Record, Records, RelationRecord, WayRecord, kind_number, kind_of_key, member_key,
 };
-use crate::{PairIndex, StateError};
+use crate::{PairIndex, StateStoreError};
 
 pub(crate) const WAYS: Blocks<Records> = Blocks::new("ways");
 pub(crate) const RELATIONS: Blocks<Records> = Blocks::new("relations");
 pub(crate) const NODES: Blocks<Records> = Blocks::new("tagged_nodes");
 pub(crate) const NODE_WAYS: PairIndex = PairIndex::new("node_ways");
-pub(crate) const MEMBER_RELATIONS: PairIndex = PairIndex::new("member_relations");
+const MEMBER_RELATIONS_TABLE: &str = "member_relations";
+pub(crate) const MEMBER_RELATIONS: PairIndex = PairIndex::new(MEMBER_RELATIONS_TABLE);
 
-/// The redb transaction a [`Reader`] reads: a snapshot of the committed state, or the transaction of a batch being
-/// applied, with its changes.
+/// What a [`Reader`] reads: a snapshot of the committed state, or the transaction of a batch being applied, with its
+/// changes.
 pub(crate) enum Snap<'a> {
-    Read(ReadTransaction),
-    Write(&'a WriteTransaction),
+    Read(Box<ReadSnapshot>),
+    Write(&'a (dyn Snapshot + Sync)),
 }
 
 impl Snapshot for Snap<'_> {
@@ -88,6 +88,7 @@ pub struct Reader<'a> {
 
 /// The IDs of `range` that can be kept: not below 0. Empty if none are.
 fn ids(range: impl RangeBounds<i64>) -> RangeInclusive<u64> {
+    const NONE: RangeInclusive<u64> = RangeInclusive::new(1, 0);
     let start = match range.start_bound() {
         Bound::Included(&s) => s.max(0),
         Bound::Excluded(&s) => s.saturating_add(1).max(0),
@@ -99,8 +100,8 @@ fn ids(range: impl RangeBounds<i64>) -> RangeInclusive<u64> {
         Bound::Unbounded => Some(i64::MAX),
     };
     match end.and_then(|e| u64::try_from(e).ok()) {
-        Some(end) => start.cast_unsigned()..=end,
-        None => RangeInclusive::new(1, 0),
+        Some(end) if start <= end.cast_signed() => start.cast_unsigned()..=end,
+        _ => NONE,
     }
 }
 
@@ -144,36 +145,36 @@ impl Reader<'_> {
     ///
     /// # Errors
     /// If `state.redb` cannot be read.
-    pub fn ways(&self, ids: &[i64]) -> Result<Vec<WayRecord>, StateError> {
-        Ok(WAYS
-            .lookup(&self.snapshot, keys(ids))?
-            .iter()
-            .map(WayRecord::decode)
-            .collect())
+    pub fn ways(&self, ids: &[i64]) -> Result<Vec<WayRecord>, StateStoreError> {
+        decode_all(
+            "ways",
+            &WAYS.lookup(&self.snapshot, keys(ids))?,
+            WayRecord::decode,
+        )
     }
 
     /// The relations `ids`, which exist.
     ///
     /// # Errors
     /// If `state.redb` cannot be read.
-    pub fn relations(&self, ids: &[i64]) -> Result<Vec<RelationRecord>, StateError> {
-        Ok(RELATIONS
-            .lookup(&self.snapshot, keys(ids))?
-            .iter()
-            .map(RelationRecord::decode)
-            .collect())
+    pub fn relations(&self, ids: &[i64]) -> Result<Vec<RelationRecord>, StateStoreError> {
+        decode_all(
+            "relations",
+            &RELATIONS.lookup(&self.snapshot, keys(ids))?,
+            RelationRecord::decode,
+        )
     }
 
     /// The tags and metadata of the nodes `ids` that have tags; none at all when the state does not keep them.
     ///
     /// # Errors
     /// If `state.redb` cannot be read.
-    pub fn tagged_nodes(&self, ids: &[i64]) -> Result<Vec<NodeRecord>, StateError> {
-        Ok(NODES
-            .lookup(&self.snapshot, keys(ids))?
-            .iter()
-            .map(NodeRecord::decode)
-            .collect())
+    pub fn tagged_nodes(&self, ids: &[i64]) -> Result<Vec<NodeRecord>, StateStoreError> {
+        decode_all(
+            "tagged_nodes",
+            &NODES.lookup(&self.snapshot, keys(ids))?,
+            NodeRecord::decode,
+        )
     }
 
     /// The ways with IDs in `range`, in ID order, read as the iterator goes: a full scan can be cut into ranges for
@@ -181,37 +182,43 @@ impl Reader<'_> {
     pub fn ways_in(
         &self,
         range: impl RangeBounds<i64>,
-    ) -> impl Iterator<Item = Result<WayRecord, StateError>> + '_ {
-        scan(WAYS.scan(&self.snapshot, ids(range)), |r| {
-            WayRecord::decode(&r)
-        })
+    ) -> impl Iterator<Item = Result<WayRecord, StateStoreError>> + '_ {
+        scan(
+            "ways",
+            WAYS.scan(&self.snapshot, ids(range)),
+            WayRecord::decode,
+        )
     }
 
     /// The relations with IDs in `range`, in ID order, as [`ways_in`](Self::ways_in) reads.
     pub fn relations_in(
         &self,
         range: impl RangeBounds<i64>,
-    ) -> impl Iterator<Item = Result<RelationRecord, StateError>> + '_ {
-        scan(RELATIONS.scan(&self.snapshot, ids(range)), |r| {
-            RelationRecord::decode(&r)
-        })
+    ) -> impl Iterator<Item = Result<RelationRecord, StateStoreError>> + '_ {
+        scan(
+            "relations",
+            RELATIONS.scan(&self.snapshot, ids(range)),
+            RelationRecord::decode,
+        )
     }
 
     /// The tagged nodes with IDs in `range`, in ID order, as [`ways_in`](Self::ways_in) reads.
     pub fn tagged_nodes_in(
         &self,
         range: impl RangeBounds<i64>,
-    ) -> impl Iterator<Item = Result<NodeRecord, StateError>> + '_ {
-        scan(NODES.scan(&self.snapshot, ids(range)), |r| {
-            NodeRecord::decode(&r)
-        })
+    ) -> impl Iterator<Item = Result<NodeRecord, StateStoreError>> + '_ {
+        scan(
+            "tagged_nodes",
+            NODES.scan(&self.snapshot, ids(range)),
+            NodeRecord::decode,
+        )
     }
 
     /// The ways through the nodes `nodes`, as (node, way) pairs sorted by node and way, each once.
     ///
     /// # Errors
     /// If `state.redb` cannot be read.
-    pub fn ways_through(&self, nodes: &[i64]) -> Result<Vec<NodeWay>, StateError> {
+    pub fn ways_through(&self, nodes: &[i64]) -> Result<Vec<NodeWay>, StateStoreError> {
         Ok(NODE_WAYS
             .lookup(&self.snapshot, keys(nodes))?
             .into_iter()
@@ -230,28 +237,54 @@ impl Reader<'_> {
     pub fn relations_with(
         &self,
         members: &[(MemberType, i64)],
-    ) -> Result<Vec<MemberRelation>, StateError> {
+    ) -> Result<Vec<MemberRelation>, StateStoreError> {
         let wanted = members
             .iter()
             .filter_map(|&(kind, id)| Some(member_key(kind, u64::try_from(id).ok()?)));
-        let mut found: Vec<MemberRelation> = MEMBER_RELATIONS
+        let mut found = MEMBER_RELATIONS
             .lookup(&self.snapshot, wanted)?
             .into_iter()
-            .map(|(key, relation)| MemberRelation {
-                kind: kind_of_key(key),
-                member: (key >> 2).cast_signed(),
-                relation: relation.cast_signed(),
+            .map(|(key, relation)| {
+                Ok(MemberRelation {
+                    kind: kind_of_key(key).ok_or(StateStoreError::Damaged {
+                        table: MEMBER_RELATIONS_TABLE,
+                        key,
+                    })?,
+                    member: (key >> 2).cast_signed(),
+                    relation: relation.cast_signed(),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, StateStoreError>>()?;
         found.sort_by_key(|m| (kind_number(m.kind), m.member, m.relation));
         Ok(found)
     }
 }
 
+/// What `decode` makes of a record; a record it cannot read is a damaged entry of `table`.
+fn decoded<T>(
+    table: &'static str,
+    record: &Record,
+    decode: fn(&Record) -> Option<T>,
+) -> Result<T, StateStoreError> {
+    decode(record).ok_or(StateStoreError::Damaged {
+        table,
+        key: record.id,
+    })
+}
+
+fn decode_all<T>(
+    table: &'static str,
+    records: &[Record],
+    decode: fn(&Record) -> Option<T>,
+) -> Result<Vec<T>, StateStoreError> {
+    records.iter().map(|r| decoded(table, r, decode)).collect()
+}
+
 /// A scan of records as objects, with its errors as the state's.
 fn scan<S: Snapshot, C: Codec<Item = Record>, T>(
+    table: &'static str,
     scan: Scan<'_, S, C>,
-    decode: impl Fn(Record) -> T,
-) -> impl Iterator<Item = Result<T, StateError>> {
-    scan.map(move |r| r.map(&decode).map_err(StateError::from))
+    decode: fn(&Record) -> Option<T>,
+) -> impl Iterator<Item = Result<T, StateStoreError>> {
+    scan.map(move |r| decoded(table, &r?, decode))
 }

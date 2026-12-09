@@ -8,11 +8,11 @@
 )]
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use osmflow::osc::{Replication, sequence_path};
 use osmflow::{MemberType, Timestamp};
+use osmflow_testkit::{Msg, deltas, file, raw_blob, state_text, write_files};
 
 type Tags = Vec<(&'static str, &'static str)>;
 
@@ -115,53 +115,6 @@ fn seconds(version: i32) -> i64 {
     1_700_000_000 + i64::from(version)
 }
 
-fn varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push(v as u8 | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn zig(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
-
-/// A message, as the bytes of its fields.
-#[derive(Default)]
-struct Msg(Vec<u8>);
-
-impl Msg {
-    fn num(&mut self, field: u32, v: u64) -> &mut Self {
-        varint(&mut self.0, u64::from(field) << 3);
-        varint(&mut self.0, v);
-        self
-    }
-
-    fn bytes(&mut self, field: u32, b: &[u8]) -> &mut Self {
-        varint(&mut self.0, u64::from(field) << 3 | 2);
-        varint(&mut self.0, b.len() as u64);
-        self.0.extend_from_slice(b);
-        self
-    }
-
-    fn packed(&mut self, field: u32, values: impl IntoIterator<Item = u64>) -> &mut Self {
-        let mut b = Vec::new();
-        values.into_iter().for_each(|v| varint(&mut b, v));
-        self.bytes(field, &b)
-    }
-
-    fn deltas(&mut self, field: u32, values: &[i64]) -> &mut Self {
-        let mut prev = 0;
-        let steps = values.iter().map(|&v| {
-            let step = zig(v - prev);
-            prev = v;
-            step
-        });
-        self.packed(field, steps.collect::<Vec<_>>())
-    }
-}
-
 /// The strings of a block, in the order they were first used; index 0 is the empty string.
 struct Strings(Vec<&'static str>);
 
@@ -177,11 +130,11 @@ impl Strings {
 
 fn info(version: i32, strings: &mut Strings) -> Msg {
     let mut m = Msg::default();
-    m.num(1, version as u64)
-        .num(2, seconds(version) as u64)
-        .num(3, 100 + version as u64)
-        .num(4, 7)
-        .num(5, strings.id("bob"));
+    m.uint(1, version as u64)
+        .uint(2, seconds(version) as u64)
+        .uint(3, 100 + version as u64)
+        .uint(4, 7)
+        .uint(5, strings.id("bob"));
     m
 }
 
@@ -195,61 +148,54 @@ fn pbf_object(o: &Obj, strings: &mut Strings) -> Msg {
         .unzip();
     match o {
         Obj::Node { id, .. } => {
-            m.num(1, zig(*id));
+            m.sint(1, *id);
         }
         Obj::Way { id, .. } | Obj::Rel { id, .. } => {
-            m.num(1, *id as u64);
+            m.int(1, *id);
         }
     }
-    m.packed(2, keys).packed(3, vals);
+    m.packed(2, &keys).packed(3, &vals);
     m.bytes(4, &info(o.version(), strings).0);
     match o {
         Obj::Node { loc, .. } => {
-            m.num(8, zig(i64::from(loc.0)))
-                .num(9, zig(i64::from(loc.1)));
+            m.sint(8, i64::from(loc.0)).sint(9, i64::from(loc.1));
         }
         Obj::Way { refs, .. } => {
-            m.deltas(8, refs);
+            m.packed(8, &deltas(refs));
         }
         Obj::Rel { members, .. } => {
-            m.packed(8, members.iter().map(|&(_, _, role)| strings.id(role)));
-            m.deltas(9, &members.iter().map(|m| m.1).collect::<Vec<_>>());
-            m.packed(
-                10,
-                members.iter().map(|m| match m.0 {
+            let roles: Vec<u64> = members
+                .iter()
+                .map(|&(_, _, role)| strings.id(role))
+                .collect();
+            let ids: Vec<i64> = members.iter().map(|m| m.1).collect();
+            let kinds: Vec<u64> = members
+                .iter()
+                .map(|m| match m.0 {
                     MemberType::Node => 0,
                     MemberType::Way => 1,
                     MemberType::Relation => 2,
-                }),
-            );
+                })
+                .collect();
+            m.packed(8, &roles)
+                .packed(9, &deltas(&ids))
+                .packed(10, &kinds);
         }
     }
     m
 }
 
-/// A blob of an uncompressed block, framed with its header.
-fn frame(out: &mut Vec<u8>, kind: &str, block: &Msg) {
-    let mut blob = Msg::default();
-    blob.bytes(1, &block.0).num(2, block.0.len() as u64);
-    let mut header = Msg::default();
-    header.bytes(1, kind.as_bytes()).num(3, blob.0.len() as u64);
-    out.extend_from_slice(&(header.0.len() as u32).to_be_bytes());
-    out.extend_from_slice(&header.0);
-    out.extend_from_slice(&blob.0);
-}
-
 /// A PBF file of `objects`, sorted by type and ID, whose header gives the replication `sequence`, if any. The nodes,
 /// the ways and the relations are a block each.
 pub(crate) fn pbf(objects: &[Obj], sequence: Option<i64>) -> Vec<u8> {
-    let mut out = Vec::new();
     let mut header = Msg::default();
     header
         .bytes(4, b"OsmSchema-V0.6")
         .bytes(5, b"Sort.Type_then_ID");
     if let Some(sequence) = sequence {
-        header.num(32, seconds(0) as u64).num(33, sequence as u64);
+        header.int(32, seconds(0)).int(33, sequence);
     }
-    frame(&mut out, "OSMHeader", &header);
+    let mut blobs = vec![("OSMHeader", raw_blob(&header.0))];
     let mut sorted = objects.to_vec();
     sorted.sort_by_key(|o| (o.element() == "relation", o.element() == "way", o.id()));
     for (field, element) in [(1, "node"), (3, "way"), (4, "relation")] {
@@ -267,9 +213,9 @@ pub(crate) fn pbf(objects: &[Obj], sequence: Option<i64>) -> Vec<u8> {
         });
         let mut block = Msg::default();
         block.bytes(1, &table.0).bytes(2, &group.0);
-        frame(&mut out, "OSMData", &block);
+        blobs.push(("OSMData", raw_blob(&block.0)));
     }
-    out
+    file(&blobs)
 }
 
 /// What a diff does to an object.
@@ -331,20 +277,21 @@ pub(crate) type Diff<'a> = &'a [(Do, Obj)];
 /// Writes a local replication stream into `dir` whose diffs are `diffs`, the first of them diff `first`, each state a
 /// minute after the one before, and returns it.
 pub(crate) fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
+    let mut files = Vec::new();
     for (sequence, diff) in (first..).zip(diffs) {
-        let path = dir.join(sequence_path(sequence));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = sequence_path(sequence);
         let changes: String = diff.iter().map(|(a, o)| xml(*a, o)).collect();
         let osc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osmChange version=\"0.6\">\n{changes}\n</osmChange>\n"
         );
-        fs::write(path.with_extension("osc.gz"), osc).unwrap();
-        let state = format!(
-            "sequenceNumber={sequence}\ntimestamp=2026-11-01T00\\:{:02}\\:00Z\n",
-            sequence % 60
-        );
-        fs::write(path.with_extension("state.txt"), &state).unwrap();
-        fs::write(dir.join("state.txt"), state).unwrap();
+        files.push((format!("{path}.osc.gz"), osc.into_bytes()));
+        files.push((
+            format!("{path}.state.txt"),
+            state_text(sequence).into_bytes(),
+        ));
     }
+    let latest = first + diffs.len() as u64 - 1;
+    files.push(("state.txt".to_owned(), state_text(latest).into_bytes()));
+    write_files(dir, &files);
     Replication::local(dir)
 }

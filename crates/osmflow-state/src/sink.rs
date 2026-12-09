@@ -13,25 +13,40 @@ pub trait Sink {
     /// What a batch can fail with.
     type Error: Error + Send + Sync + 'static;
 
-    /// The last revision this sink has committed, if it knows; recovery uses it to skip a batch it already has, so a
-    /// sink that cannot tell returns none, and may be sent the batch of an interrupted update again.
+    /// The last batch this sink has committed, if it knows. The state asks once in each update that has work to do
+    /// or an unfinished batch to run again: it refuses a sink that follows another state or is out of step, and skips
+    /// the unfinished batch if the sink has it. A sink that cannot tell returns none, and is sent an unfinished batch
+    /// again.
     ///
     /// # Errors
     /// If the sink cannot be read.
-    fn applied(&mut self) -> Result<Option<u64>, Self::Error>;
+    fn applied(&mut self) -> Result<Option<Applied>, Self::Error>;
 
     /// One batch. It must be safe to receive the same batch twice: recovery after a crash may send it again.
     ///
-    /// The state has the batch's changes while this runs, but they are not kept until it returns: an error stops the
-    /// update, the state keeps its place before the batch, and the next update sends the batch again.
+    /// While this runs, [`Batch::reader`] reads the state as it will be after the batch. The state commits the batch
+    /// after this returns: an error stops the update, the state keeps its place before the batch, and the next update
+    /// sends the batch again.
     ///
     /// # Errors
     /// Whatever the sink fails with.
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), Self::Error>;
 }
 
+/// What a sink has committed: the batch's revision, and the state it is of, so a sink cannot be mixed up with another
+/// state's or an earlier import's. A sink stores both from the [`Batch`] it commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Applied {
+    /// The identity of the state ([`Batch::id`]).
+    pub id: i64,
+    /// The revision of the batch ([`Batch::revision`]).
+    pub revision: u64,
+}
+
 /// The changes of one batch of diffs, with the state as it is after them.
 pub struct Batch<'a> {
+    /// The state's identity, which an import makes and updates keep: a sink stores it with [`revision`](Self::revision).
+    pub id: i64,
     /// The state's revision after this batch: the import is 1, and each batch adds one.
     pub revision: u64,
     /// The sequences of the diffs merged into the batch.

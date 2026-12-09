@@ -22,7 +22,7 @@ pub enum StopReason {
 }
 
 /// A request to stop between units of work, shared by every clone: an update checks it before each batch of diffs and
-/// finishes the batch it has begun, so the database and its files stay consistent.
+/// finishes the batch it has begun, so the data and its files stay consistent.
 ///
 /// It stops on a time limit, on [`request`](Self::request) from any thread, and, with the `signals` feature, on
 /// Ctrl+C, SIGTERM and SIGHUP. A default `Stop` never asks.

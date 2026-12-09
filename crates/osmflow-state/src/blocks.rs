@@ -4,12 +4,19 @@
 //! billion objects are millions of entries, not a billion. An entry's value is its items in order, encoded by the
 //! table's [`Codec`].
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::vec;
 
 use rayon::prelude::*;
-use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction};
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition, TableError,
+    WriteTransaction,
+};
+
+use crate::StateStoreError;
 
 /// IDs per block.
 pub(crate) const BLOCK: u64 = 256;
@@ -27,8 +34,8 @@ pub(crate) trait Codec {
     /// The ID the item belongs to, which says its block.
     fn id(item: &Self::Item) -> u64;
 
-    /// The items of block `block`, from [`encode`](Self::encode).
-    fn decode(block: u64, bytes: &[u8]) -> Vec<Self::Item>;
+    /// The items of block `block`, from [`encode`](Self::encode); none if `bytes` are damaged.
+    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Self::Item>>;
 
     /// A block's items, which are sorted, not empty, and all of the same block.
     fn encode(items: &[Self::Item]) -> Vec<u8>;
@@ -103,6 +110,8 @@ impl Snapshot for ReadTransaction {
     }
 }
 
+/// Opens a table for each access, which is what a transaction that also writes can do: it has the table open only
+/// while it writes it.
 impl Snapshot for WriteTransaction {
     fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
         read(&self.open_table(table(name))?, keys)
@@ -114,6 +123,101 @@ impl Snapshot for WriteTransaction {
         keys: RangeInclusive<u64>,
     ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
         first(&self.open_table(table(name))?, keys)
+    }
+}
+
+/// A table of a read transaction, which threads share.
+type Handle = Arc<ReadOnlyTable<u64, &'static [u8]>>;
+
+/// A read transaction that opens each table once, however many threads read it or blocks they read.
+pub(crate) struct ReadSnapshot {
+    txn: ReadTransaction,
+    /// The tables opened so far; none for one the file does not have.
+    tables: RwLock<HashMap<&'static str, Option<Handle>>>,
+}
+
+impl ReadSnapshot {
+    pub(crate) fn new(txn: ReadTransaction) -> Self {
+        Self {
+            txn,
+            tables: RwLock::default(),
+        }
+    }
+
+    fn table(&self, name: &'static str) -> Result<Option<Handle>, redb::Error> {
+        if let Some(t) = self
+            .tables
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
+            return Ok(t.clone());
+        }
+        let opened = match self.txn.open_table(table(name)) {
+            Ok(t) => Some(Arc::new(t)),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut tables = self.tables.write().unwrap_or_else(PoisonError::into_inner);
+        Ok(tables.entry(name).or_insert(opened).clone())
+    }
+}
+
+impl Snapshot for ReadSnapshot {
+    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+        self.table(name)?
+            .map_or_else(|| Ok(Vec::new()), |t| read(&*t, keys))
+    }
+
+    fn next_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        self.table(name)?.map_or(Ok(None), |t| first(&*t, keys))
+    }
+}
+
+/// A write transaction read while it is being written, as a sink reads the batch it is given. `redb` allows a table
+/// to be open once in a write transaction, so the tables are opened on first use, kept, and read one thread at a
+/// time: threads that read the same transaction take turns.
+pub(crate) struct WriteSnapshot<'t> {
+    txn: &'t WriteTransaction,
+    tables: Mutex<HashMap<&'static str, Table<'t, u64, &'static [u8]>>>,
+}
+
+impl<'t> WriteSnapshot<'t> {
+    pub(crate) fn new(txn: &'t WriteTransaction) -> Self {
+        Self {
+            txn,
+            tables: Mutex::default(),
+        }
+    }
+
+    fn with<R>(
+        &self,
+        name: &'static str,
+        read: impl FnOnce(&Table<'t, u64, &'static [u8]>) -> Result<R, redb::Error>,
+    ) -> Result<R, redb::Error> {
+        let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tables.contains_key(name) {
+            tables.insert(name, self.txn.open_table(table(name))?);
+        }
+        read(&tables[name])
+    }
+}
+
+impl Snapshot for WriteSnapshot<'_> {
+    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+        self.with(name, |t| read(t, keys))
+    }
+
+    fn next_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        self.with(name, |t| first(t, keys))
     }
 }
 
@@ -132,6 +236,39 @@ pub(crate) struct Blocks<C> {
     items: PhantomData<C>,
 }
 
+/// Items grouped into the blocks they belong in, and encoded, ready to be written without more work in the
+/// transaction.
+pub(crate) struct Staged<C: Codec> {
+    blocks: Vec<StagedBlock<C>>,
+}
+
+struct StagedBlock<C: Codec> {
+    block: u64,
+    bytes: Vec<u8>,
+    /// The items, kept for the first and last block only: a neighbouring set of items can share those, and what is
+    /// stored there is merged with them.
+    items: Option<Vec<C::Item>>,
+}
+
+impl<C: Codec> Staged<C> {
+    /// The bytes the blocks take.
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.bytes.len()).sum()
+    }
+}
+
+/// `items`, sorted by ID, as slices of the items of one block each.
+fn by_block<C: Codec>(items: &[C::Item]) -> Vec<&[C::Item]> {
+    items
+        .chunk_by(|a, b| C::id(a) / BLOCK == C::id(b) / BLOCK)
+        .collect()
+}
+
+/// The number of the block that `items`, sorted and of one block, belong to, and their encoding.
+fn encode_block<C: Codec>(items: &[C::Item]) -> (u64, Vec<u8>) {
+    (C::id(&items[0]) / BLOCK, C::encode(items))
+}
+
 impl<C: Codec> Blocks<C> {
     pub(crate) const fn new(name: &'static str) -> Self {
         Self {
@@ -140,17 +277,24 @@ impl<C: Codec> Blocks<C> {
         }
     }
 
+    fn decode(&self, block: u64, bytes: &[u8]) -> Result<Vec<C::Item>, StateStoreError> {
+        C::decode(block, bytes).ok_or(StateStoreError::Damaged {
+            table: self.name,
+            key: block,
+        })
+    }
+
     /// The items with these IDs, in any order and with repeats, sorted.
     pub(crate) fn lookup(
         &self,
         snapshot: &impl Snapshot,
         ids: impl IntoIterator<Item = u64>,
-    ) -> Result<Vec<C::Item>, redb::Error> {
+    ) -> Result<Vec<C::Item>, StateStoreError> {
         let (ids, blocks) = sorted_with_blocks(ids.into_iter().collect());
         let mut out = Vec::new();
         for (block, bytes) in snapshot.blocks(self.name, &blocks)? {
             out.extend(
-                C::decode(block, &bytes)
+                self.decode(block, &bytes)?
                     .into_iter()
                     .filter(|item| ids.binary_search(&C::id(item)).is_ok()),
             );
@@ -164,11 +308,16 @@ impl<C: Codec> Blocks<C> {
         snapshot: &'a S,
         ids: RangeInclusive<u64>,
     ) -> Scan<'a, S, C> {
+        let last = *ids.end() / BLOCK;
         Scan {
-            name: self.name,
+            table: Self::new(self.name),
             snapshot,
-            next: *ids.start() / BLOCK,
-            last: *ids.end() / BLOCK,
+            next: if ids.is_empty() {
+                last + 1
+            } else {
+                *ids.start() / BLOCK
+            },
+            last,
             ids,
             items: Vec::new().into_iter(),
         }
@@ -181,7 +330,7 @@ impl<C: Codec> Blocks<C> {
         txn: &WriteTransaction,
         puts: &[C::Item],
         deletes: &[u64],
-    ) -> Result<(), redb::Error> {
+    ) -> Result<(), StateStoreError> {
         let (ids, blocks) = sorted_with_blocks(
             puts.iter()
                 .map(C::id)
@@ -203,12 +352,13 @@ impl<C: Codec> Blocks<C> {
         txn: &WriteTransaction,
         blocks: impl IntoIterator<Item = u64>,
         mut edit: impl FnMut(u64, &mut Vec<C::Item>),
-    ) -> Result<(), redb::Error> {
+    ) -> Result<(), StateStoreError> {
         let mut table = txn.open_table(table(self.name))?;
         for block in blocks {
             let mut items = table
                 .get(block)?
-                .map(|v| C::decode(block, v.value()))
+                .map(|v| self.decode(block, v.value()))
+                .transpose()?
                 .unwrap_or_default();
             edit(block, &mut items);
             if items.is_empty() {
@@ -220,16 +370,73 @@ impl<C: Codec> Blocks<C> {
         Ok(())
     }
 
+    /// Encodes `items`, which are sorted, into blocks, without a transaction: it can be done on any thread, and
+    /// [`insert`](Self::insert) writes them.
+    pub(crate) fn stage(items: &[C::Item]) -> Staged<C> {
+        let chunks = by_block::<C>(items);
+        let last = chunks.len().saturating_sub(1);
+        let blocks = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, items)| {
+                let (block, bytes) = encode_block::<C>(items);
+                StagedBlock {
+                    block,
+                    bytes,
+                    items: (i == 0 || i == last).then(|| items.to_vec()),
+                }
+            })
+            .collect();
+        Staged { blocks }
+    }
+
+    /// Writes staged blocks. Blocks the table has no entry for are written as they are, and the first and last are
+    /// merged with an entry that a neighbouring set of items made.
+    pub(crate) fn insert(
+        &self,
+        txn: &WriteTransaction,
+        staged: &Staged<C>,
+    ) -> Result<(), StateStoreError> {
+        let mut table = txn.open_table(table(self.name))?;
+        for StagedBlock {
+            block,
+            bytes,
+            items,
+        } in &staged.blocks
+        {
+            let stored = match items {
+                Some(_) => table
+                    .get(block)?
+                    .map(|v| self.decode(*block, v.value()))
+                    .transpose()?,
+                None => None,
+            };
+            match (stored, items) {
+                (Some(mut merged), Some(items)) => {
+                    merged.extend_from_slice(items);
+                    merged.sort_unstable();
+                    table.insert(block, C::encode(&merged).as_slice())?;
+                }
+                _ => {
+                    table.insert(block, bytes.as_slice())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `items`, which are sorted and fill whole blocks, encoding the blocks on all threads.
-    pub(crate) fn write(&self, txn: &WriteTransaction, items: &[C::Item]) -> Result<(), redb::Error>
+    pub(crate) fn write(
+        &self,
+        txn: &WriteTransaction,
+        items: &[C::Item],
+    ) -> Result<(), StateStoreError>
     where
         C::Item: Sync,
     {
-        let blocks: Vec<(u64, Vec<u8>)> = items
-            .chunk_by(|a, b| C::id(a) / BLOCK == C::id(b) / BLOCK)
-            .collect::<Vec<_>>()
+        let blocks: Vec<(u64, Vec<u8>)> = by_block::<C>(items)
             .into_par_iter()
-            .map(|items| (C::id(&items[0]) / BLOCK, C::encode(items)))
+            .map(|items| encode_block::<C>(items))
             .collect();
         let mut table = txn.open_table(table(self.name))?;
         for (block, value) in &blocks {
@@ -241,7 +448,7 @@ impl<C: Codec> Blocks<C> {
 
 /// The items of a range of IDs, from [`Blocks::scan`].
 pub(crate) struct Scan<'a, S, C: Codec> {
-    name: &'static str,
+    table: Blocks<C>,
     snapshot: &'a S,
     ids: RangeInclusive<u64>,
     /// The next block to read, and the last.
@@ -251,7 +458,7 @@ pub(crate) struct Scan<'a, S, C: Codec> {
 }
 
 impl<S: Snapshot, C: Codec> Iterator for Scan<'_, S, C> {
-    type Item = Result<C::Item, redb::Error>;
+    type Item = Result<C::Item, StateStoreError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -263,15 +470,22 @@ impl<S: Snapshot, C: Codec> Iterator for Scan<'_, S, C> {
             if self.next > self.last {
                 return None;
             }
-            match self.snapshot.next_block(self.name, self.next..=self.last) {
+            let name = self.table.name;
+            match self.snapshot.next_block(name, self.next..=self.last) {
                 Err(e) => {
                     self.next = self.last + 1;
-                    return Some(Err(e));
+                    return Some(Err(e.into()));
                 }
                 Ok(None) => self.next = self.last + 1,
                 Ok(Some((block, bytes))) => {
                     self.next = block + 1;
-                    self.items = C::decode(block, &bytes).into_iter();
+                    match self.table.decode(block, &bytes) {
+                        Ok(items) => self.items = items.into_iter(),
+                        Err(e) => {
+                            self.next = self.last + 1;
+                            return Some(Err(e));
+                        }
+                    }
                 }
             }
         }

@@ -4,7 +4,7 @@ use osmflow::osc::{COMMIT_DELAY, Replication, Start, StateSource, plan};
 use osmflow::{Header, Timestamp};
 use tracing::{info, warn};
 
-use crate::StateError;
+use crate::StateStoreError;
 
 /// Where a PBF file is in its replication stream, from [`replication_start`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub fn replication_start(
     url: Option<&str>,
     sequence: Option<u64>,
     replication: Option<&Replication>,
-) -> Result<ReplicationStart, StateError> {
+) -> Result<ReplicationStart, StateStoreError> {
     let header_sequence = match header.replication_sequence.map(i64::cast_unsigned) {
         Some(h) if !same_url(url, header.replication_base_url.as_deref()) => {
             header_stream(h, header.replication_timestamp, replication)?
@@ -70,7 +70,7 @@ fn header_stream(
     h: u64,
     time: Option<Timestamp>,
     replication: Option<&Replication>,
-) -> Result<Option<u64>, StateError> {
+) -> Result<Option<u64>, StateStoreError> {
     let Some(r) = replication else {
         return Ok(Some(h));
     };
@@ -92,7 +92,7 @@ fn start(
     header: Option<u64>,
     file_time: Option<Timestamp>,
     replication: Option<&Replication>,
-) -> Result<(u64, Option<Timestamp>), StateError> {
+) -> Result<(u64, Option<Timestamp>), StateStoreError> {
     // The last sequence the file is known to have, and its state's time
     let bound = match (header, replication, file_time) {
         (Some(h), ..) => Some((h, file_time)),
@@ -114,24 +114,19 @@ fn start(
             Ok((b, time))
         }
         (Some(g), Some((b, time))) if g == b => Ok((g, time)),
-        (Some(g), Some((b, _))) if g > b => Err(StateError::input(match header {
-            Some(_) => format!(
-                "the header says the file is up to diff {b}, so diffs {} to {g} would be skipped; give sequence \
-                 {b} or earlier",
-                b + 1
-            ),
-            None => format!(
-                "the file has the changes made up to {}, and a change can show in a diff {} minutes after it is \
-                 made, so diffs {} to {g} may have changes it does not have; give sequence {b} or earlier",
-                file_time.unwrap_or_default(),
-                COMMIT_DELAY.as_secs() / 60,
-                b + 1,
-            ),
-        })),
+        (Some(given), Some((bound, _))) if given > bound => Err(match header {
+            Some(header) => StateStoreError::SequenceAfterHeader { given, header },
+            None => StateStoreError::SequenceAfterFile {
+                given,
+                bound,
+                file_time: file_time.unwrap_or_default(),
+                delay_minutes: COMMIT_DELAY.as_secs() / 60,
+            },
+        }),
         (Some(g), bound) => {
             if let Some((b, _)) = bound {
                 warn!(
-                    "sequence {g} is {} diffs before the file's {b}: until they are applied, the database has older \
+                    "sequence {g} is {} diffs before the file's {b}: until they are applied, the state has older \
                      versions of the objects they change, and nodes they move add to their ways' minor",
                     b - g
                 );
@@ -142,12 +137,9 @@ fn start(
                 .map(|s| s.timestamp);
             Ok((g, time))
         }
-        (None, None) => Err(StateError::input(if file_time.is_some() {
-            "the header gives no replication sequence; give the replication stream, to find it from the file's \
-             timestamp, or the sequence"
-        } else {
-            "the header gives neither a replication sequence nor a timestamp; give the sequence"
-        })),
+        (None, None) => Err(StateStoreError::NoSequence {
+            has_time: file_time.is_some(),
+        }),
     }
 }
 

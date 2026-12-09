@@ -9,20 +9,21 @@ use std::{fs, io, mem};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
-use osmflow::{Block, PbfReader, Select};
+use osmflow::{AreaRules, Block, PbfReader, Select};
 use redb::{Database, Durability, WriteTransaction};
 use tracing::info;
 
+use crate::blocks::Blocks;
 use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
 use crate::meta::{self, Meta, Position};
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
 use crate::records::{
-    Record, member_key, meta_of, node_payload, relation_is_area, relation_payload, way_payload,
+    Record, Records, member_key, meta_of, node_payload, relation_is_area, relation_payload,
+    way_payload,
 };
 use crate::sort::Sorter;
 use crate::{
-    ReplicationStart, StateError, StateOpts, random_id, remove_node_file, replication_start,
-    way_pairs,
+    ReplicationStart, StateStoreError, random_id, remove_node_file, replication_start, way_pairs,
 };
 
 /// The revision of the imported data.
@@ -31,16 +32,27 @@ const IMPORT_REVISION: u64 = 1;
 const COMMIT_BYTES: usize = 256 << 20;
 
 /// How to import.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ImportOpts {
-    /// What the state keeps.
-    pub state: StateOpts,
+    /// Whether to keep the tags and metadata of ways, relations and tagged nodes, which a consumer that only needs
+    /// geometry does not. On by default. The version, time, changeset and user of an object are kept with its tags.
+    pub tags: bool,
     /// The URL of the replication stream that continues the file, kept for updates, instead of the one its header
     /// names.
     pub replication_url: Option<String>,
     /// The stream's sequence the file is up to, instead of the one its header gives. Without either, it is found from
     /// the file's timestamp in the stream, as for a planet file; see [`replication_start`].
     pub sequence: Option<u64>,
+}
+
+impl Default for ImportOpts {
+    fn default() -> Self {
+        Self {
+            tags: true,
+            replication_url: None,
+            sequence: None,
+        }
+    }
 }
 
 /// What an import loaded.
@@ -79,7 +91,8 @@ impl Writer {
 /// type and ID, a pass over its blocks that [`push`](Self::push)es each, and [`finish`](Self::finish). Without a file,
 /// a builder made and finished gives an empty state at a replication position, which updates fill with creations.
 pub struct StateBuilder {
-    opts: StateOpts,
+    tags: bool,
+    rules: AreaRules,
     start: ReplicationStart,
     id: i64,
     db: Database,
@@ -100,16 +113,17 @@ impl StateBuilder {
     /// If the directory or the files cannot be made.
     pub fn create(
         dir: impl AsRef<Path>,
-        opts: StateOpts,
+        tags: bool,
         start: ReplicationStart,
-    ) -> Result<Self, StateError> {
+    ) -> Result<Self, StateStoreError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         remove_node_file(&dir.join(NODES_FILE))?;
         remove_file(&dir.join(STATE_FILE))?;
         let db = Database::create(dir.join(STATE_FILE))?;
         Ok(Self {
-            opts,
+            tags,
+            rules: AreaRules::default(),
             start,
             id: random_id(),
             writer: Mutex::new(Writer::begin(&db)?),
@@ -127,7 +141,7 @@ impl StateBuilder {
     ///
     /// # Errors
     /// If the file cannot be read or is not sorted, or the node file cannot be written.
-    pub fn load_nodes(&mut self, pbf: &PbfReader) -> Result<u64, StateError> {
+    pub fn load_nodes(&mut self, pbf: &PbfReader) -> Result<u64, StateStoreError> {
         self.nodes = pbf.load_nodes(&mut self.store)?;
         self.store.preload()?;
         Ok(self.nodes)
@@ -145,9 +159,9 @@ impl StateBuilder {
     ///
     /// # Errors
     /// If `state.redb` or the sort's temporary files cannot be written.
-    pub fn push(&self, block: &Block) -> Result<(), StateError> {
-        let tags = self.opts.tags;
-        let rules = &self.opts.area_rules;
+    pub fn push(&self, block: &Block) -> Result<(), StateStoreError> {
+        let tags = self.tags;
+        let rules = &self.rules;
         let (mut nodes, mut ways, mut relations) = (Vec::new(), Vec::new(), Vec::new());
         let (mut node_ways, mut members) = (Vec::new(), Vec::new());
         if tags {
@@ -182,11 +196,16 @@ impl StateBuilder {
         self.node_ways.extend(node_ways)?;
         self.member_relations.extend(members)?;
 
+        let staged = [(&NODES, nodes), (&WAYS, ways), (&RELATIONS, relations)].map(
+            |(table, mut records)| {
+                records.sort_unstable();
+                (table, Blocks::<Records>::stage(&records))
+            },
+        );
         let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        for (table, mut records) in [(&NODES, nodes), (&WAYS, ways), (&RELATIONS, relations)] {
-            records.sort_unstable();
-            w.bytes += records.iter().map(|r| r.payload.len()).sum::<usize>();
-            table.put(&w.txn, &records, &[])?;
+        for (table, staged) in &staged {
+            w.bytes += staged.len();
+            table.insert(&w.txn, staged)?;
         }
         if w.bytes >= COMMIT_BYTES {
             let full = mem::replace(&mut *w, Writer::begin(&self.db)?);
@@ -200,7 +219,7 @@ impl StateBuilder {
     ///
     /// # Errors
     /// If the sort or a file fails.
-    pub fn finish(mut self) -> Result<ImportStats, StateError> {
+    pub fn finish(mut self) -> Result<ImportStats, StateStoreError> {
         let t = Instant::now();
         let writer = self
             .writer
@@ -218,7 +237,7 @@ impl StateBuilder {
                 timestamp: self.start.timestamp,
                 revision: IMPORT_REVISION,
             },
-            tags: self.opts.tags,
+            tags: self.tags,
             first: self.start.sequence,
             journal: None,
         };
@@ -247,7 +266,7 @@ impl StateBuilder {
         pbf: impl AsRef<Path>,
         replication: Option<&Replication>,
         opts: &ImportOpts,
-    ) -> Result<ImportStats, StateError> {
+    ) -> Result<ImportStats, StateStoreError> {
         let reader = PbfReader::open(pbf)?;
         let start = replication_start(
             reader.header(),
@@ -255,7 +274,7 @@ impl StateBuilder {
             opts.sequence,
             replication,
         )?;
-        let mut builder = Self::create(dir, opts.state.clone(), start)?;
+        let mut builder = Self::create(dir, opts.tags, start)?;
         builder.load_nodes(&reader)?;
         reader.par_unordered(Select::all(), |block| Ok(builder.push(&block)?))?;
         builder.finish()

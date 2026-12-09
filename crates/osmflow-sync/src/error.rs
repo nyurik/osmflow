@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use osmflow::PbfError;
 use osmflow::nodes::NodeStoreError;
 use osmflow::osc::OscError;
-use osmflow_state::StateError;
+use osmflow_state::StateStoreError;
 
 /// An error of an import, an update or a rebuild.
 #[derive(Debug, thiserror::Error)]
@@ -20,7 +20,7 @@ pub enum SyncError {
     Osc(#[from] OscError),
     /// Reading the replication stream, or checking that it fits the database, failed.
     #[error(transparent)]
-    Replication(#[from] StateError),
+    Replication(#[from] StateStoreError),
     /// The node file failed.
     #[error(transparent)]
     Nodes(#[from] NodeStoreError),
@@ -30,7 +30,7 @@ pub enum SyncError {
         /// The index file.
         path: PathBuf,
         /// What failed.
-        source: redb::Error,
+        source: StateStoreError,
     },
     /// A file is missing: the node file or the reverse index, which `rebuild` makes again.
     #[error("{path} does not exist; `rebuild` makes it from the database", path = .0.display())]
@@ -47,7 +47,7 @@ pub enum SyncError {
 }
 
 impl SyncError {
-    pub(crate) fn index(path: &Path, source: redb::Error) -> Self {
+    pub(crate) fn index(path: &Path, source: StateStoreError) -> Self {
         Self::Index {
             path: path.to_path_buf(),
             source,

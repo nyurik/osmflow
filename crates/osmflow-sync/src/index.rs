@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 pub(crate) use osmflow_state::Pair;
-use osmflow_state::{FillError, PairIndex};
+use osmflow_state::{PairIndex, StateStoreError};
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 
 use crate::SyncError;
@@ -32,7 +32,7 @@ impl ReverseIndex {
         pairs: impl Iterator<Item = io::Result<Pair>>,
     ) -> Result<(Self, u64), SyncError> {
         remove(path)?;
-        let at = |e: redb::Error| SyncError::index(path, e);
+        let at = |e: StateStoreError| SyncError::index(path, e);
         let db = Database::create(path).map_err(|e| at(e.into()))?;
         let count = WAYS
             .fill(&db, pairs, |txn| {
@@ -41,9 +41,12 @@ impl ReverseIndex {
                 meta.insert("rev", rev)?;
                 Ok(())
             })
-            .map_err(|e| match e {
-                FillError::Pairs(e) => SyncError::Io(e),
-                FillError::Index(e) => at(e),
+            .map_err(|e| {
+                if let StateStoreError::Io(e) = e {
+                    SyncError::Io(e)
+                } else {
+                    at(e)
+                }
             })?;
         let index = Self {
             db,
@@ -66,7 +69,7 @@ impl ReverseIndex {
 
     /// The identity of the database the index was built for, and the revision it is up to.
     pub(crate) fn stamp(&self) -> Result<(i64, i64), SyncError> {
-        (|| -> Result<_, redb::Error> {
+        (|| -> Result<_, StateStoreError> {
             let txn = self.db.begin_read()?;
             let meta = txn.open_table(META)?;
             let get = |k| meta.get(k).map(|v| v.map_or(0, |v| v.value()));
@@ -80,13 +83,13 @@ impl ReverseIndex {
         &self,
         nodes: impl IntoIterator<Item = u64>,
     ) -> Result<Vec<Pair>, SyncError> {
-        (|| -> Result<_, redb::Error> { WAYS.lookup(&self.db.begin_read()?, nodes) })()
+        (|| -> Result<_, StateStoreError> { WAYS.lookup(&self.db.begin_read()?, nodes) })()
             .map_err(|e| SyncError::index(&self.path, e))
     }
 
     /// Removes `remove` and adds `add`, both sorted, and records `rev`, in one commit.
     pub(crate) fn apply(&self, remove: &[Pair], add: &[Pair], rev: i64) -> Result<(), SyncError> {
-        (|| -> Result<(), redb::Error> {
+        (|| -> Result<(), StateStoreError> {
             let txn = self.db.begin_write()?;
             WAYS.apply(&txn, remove, add)?;
             txn.open_table(META)?.insert("rev", rev)?;

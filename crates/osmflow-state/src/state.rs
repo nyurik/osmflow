@@ -4,41 +4,22 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Instant;
 
-use osmflow::AreaRules;
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use redb::{Database, ReadableDatabase as _};
 use tracing::{debug, info};
 
+use crate::blocks::{ReadSnapshot, WriteSnapshot};
 use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
 use crate::meta::{self, FORMAT, Journal, Meta, Position};
 use crate::reader::Snap;
+use crate::update::{moved_nodes, put_location};
 use crate::write::write_batch;
 use crate::{
-    Batch, FollowOpts, Reader, Sink, StateError, UpdateError, UpdateOpts, UpdateStats, batch_end,
-    check_stream, follow_with, moved_nodes, put_location, read_diffs, set_locations,
+    Applied, Batch, FollowOpts, Reader, Sink, StateStoreError, UpdateError, UpdateOpts,
+    UpdateStats, batch_end, check_stream, follow_with, read_diffs, set_locations,
 };
-
-/// What a state keeps, chosen by the import.
-#[derive(Debug, Clone)]
-pub struct StateOpts {
-    /// Whether to keep the tags and metadata of ways, relations and tagged nodes, which a consumer that only needs
-    /// geometry does not. On by default. The version, time, changeset and user of an object are kept with its tags.
-    pub tags: bool,
-    /// Which closed ways are areas, for the ways' `area` flag. The flag is made when a way is written, so updates must
-    /// use the rules the import used: [`State::with_area_rules`] gives them. [`AreaRules::default`] by default.
-    pub area_rules: AreaRules,
-}
-
-impl Default for StateOpts {
-    fn default() -> Self {
-        Self {
-            tags: true,
-            area_rules: AreaRules::default(),
-        }
-    }
-}
 
 /// A complete current copy of OpenStreetMap's topology, in a directory of two files: `nodes.cache`, every node's
 /// location, and `state.redb`, everything else. [`StateBuilder`](crate::StateBuilder) makes it from a PBF file, and
@@ -51,7 +32,6 @@ pub struct State {
     db: Database,
     store: PagedStore,
     tags: bool,
-    area_rules: AreaRules,
     /// Whether a batch was begun and not finished, or finished in `state.redb` and not in the node file.
     pending: bool,
     #[cfg(test)]
@@ -59,82 +39,74 @@ pub struct State {
 }
 
 impl State {
-    /// Opens the state in `dir`, made by an import. Opening checks that the files are of one import and that none
-    /// is ahead of the other; a batch cut short by a crash is finished by the next [`update`](Self::update).
+    /// Opens the state in `dir`, made by an import. Opening checks that the files are of one import and that the node
+    /// file is not ahead of `state.redb` or more than one revision behind it, which is what a crash leaves; a batch
+    /// cut short by a crash is finished by the next [`update`](Self::update).
     ///
     /// # Errors
-    /// If a file is missing, an import did not finish, the files are of different imports or in another format, or
-    /// another process or state has them open. An import again makes them.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self, StateError> {
+    /// If a file is missing, an import did not finish, the files are of different imports, one is restored from a
+    /// backup, `state.redb` is in another format or damaged, or another process or state has them open. An import
+    /// again makes them.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self, StateStoreError> {
         let dir = dir.as_ref();
         let (db_path, nodes_path) = (dir.join(STATE_FILE), dir.join(NODES_FILE));
         for path in [&db_path, &nodes_path] {
             if !path.exists() {
-                return Err(StateError::Missing(path.clone()));
+                return Err(StateStoreError::Missing(path.clone()));
             }
         }
         let db = Database::open(&db_path)?;
         let Some((format, meta)) = meta::read(&db)? else {
-            return Err(StateError::Mismatch(format!(
-                "the import into {} did not finish: import again",
-                dir.display()
-            )));
+            return Err(StateStoreError::NotImported(db_path));
         };
         if format != FORMAT {
-            return Err(StateError::Mismatch(format!(
-                "{} has format {format}, but this osmflow-state reads {FORMAT}: import again",
-                db_path.display()
-            )));
+            return Err(StateStoreError::Format {
+                found: format,
+                expected: FORMAT,
+            });
         }
         let store = PagedStore::open(&nodes_path)?;
-        let id = store.metadata().get(ID_KEY);
-        if id != Some(&meta.position.id.to_le_bytes()[..]) {
-            return Err(StateError::Mismatch(format!(
-                "{} was not made with {}: import again",
-                nodes_path.display(),
-                db_path.display()
-            )));
+        let state = meta.position.id;
+        let nodes = store
+            .metadata()
+            .get(ID_KEY)
+            .and_then(|b| Some(i64::from_le_bytes(b.try_into().ok()?)));
+        if nodes != Some(state) {
+            return Err(StateStoreError::NodesOfOtherImport { state, nodes });
         }
-        let stamp = store.stamp();
-        if stamp > meta.position.revision {
-            return Err(StateError::Mismatch(format!(
-                "{} is at revision {stamp}, ahead of {}'s {}, as after restoring one of them from a backup: import \
-                 again",
-                nodes_path.display(),
-                db_path.display(),
-                meta.position.revision
-            )));
+        let (nodes, state) = (store.stamp(), meta.position.revision);
+        if nodes > state {
+            return Err(StateStoreError::NodesAhead { nodes, state });
+        }
+        if nodes + 1 < state {
+            return Err(StateStoreError::NodesBehind { nodes, state });
+        }
+        if let Some(journal) = meta.journal.as_ref().map(|j| j.revision)
+            && journal != state + 1
+        {
+            return Err(StateStoreError::JournalRevision { journal, state });
         }
         Ok(Self {
             db,
-            pending: meta.journal.is_some() || stamp < meta.position.revision,
+            pending: meta.journal.is_some() || nodes < state,
             store,
             tags: meta.tags,
-            area_rules: AreaRules::default(),
             #[cfg(test)]
             crash_after: None,
         })
     }
 
-    /// Uses `rules` to tell which ways are areas in later updates. They must be the rules the import used, which the
-    /// state does not keep.
-    #[must_use]
-    pub fn with_area_rules(mut self, rules: AreaRules) -> Self {
-        self.area_rules = rules;
-        self
-    }
-
-    fn meta(&self) -> Result<Meta, StateError> {
-        meta::read(&self.db)?.map(|(_, meta)| meta).ok_or_else(|| {
-            StateError::Mismatch("the state's meta is missing: import again".to_owned())
-        })
+    fn meta(&self) -> Result<Meta, StateStoreError> {
+        meta::read(&self.db)?
+            .map(|(_, meta)| meta)
+            .ok_or_else(|| StateStoreError::NotImported(STATE_FILE.into()))
     }
 
     /// Where the state is: its identity, its place in the replication stream, and its revision.
     ///
     /// # Errors
     /// If `state.redb` cannot be read.
-    pub fn position(&self) -> Result<Position, StateError> {
+    pub fn position(&self) -> Result<Position, StateStoreError> {
         Ok(self.meta()?.position)
     }
 
@@ -142,15 +114,15 @@ impl State {
     /// update later does, which needs `&mut self`, so no reader lives through one.
     ///
     /// # Errors
-    /// [`StateError::Interrupted`] if an update was cut short in the middle of a batch: [`update`](Self::update)
+    /// [`StateStoreError::Interrupted`] if an update was cut short in the middle of a batch: [`update`](Self::update)
     /// finishes it. Or if `state.redb` cannot be read.
-    pub fn reader(&self) -> Result<Reader<'_>, StateError> {
+    pub fn reader(&self) -> Result<Reader<'_>, StateStoreError> {
         if self.pending {
-            return Err(StateError::Interrupted);
+            return Err(StateStoreError::Interrupted);
         }
         Ok(Reader {
             store: &self.store,
-            snapshot: Snap::Read(self.db.begin_read()?),
+            snapshot: Snap::Read(Box::new(ReadSnapshot::new(self.db.begin_read()?))),
             tags: self.tags,
         })
     }
@@ -177,19 +149,20 @@ impl State {
         opts: &UpdateOpts,
     ) -> Result<UpdateStats, UpdateError<S::Error>> {
         let at = self.position()?;
-        check_stream(
-            "the state's",
-            at.url.as_deref(),
-            at.sequence,
-            at.timestamp,
-            replication,
-        )?;
-        self.recover(replication, sink)?;
-        let mut at = self.position()?;
+        check_stream(at.url.as_deref(), at.sequence, at.timestamp, replication)?;
         let latest = match opts.until {
             Some(until) => until,
             None => replication.state()?.sequence,
         };
+        if !self.pending && at.sequence >= latest {
+            return Ok(UpdateStats {
+                sequence: at.sequence.cast_signed(),
+                ..UpdateStats::default()
+            });
+        }
+        let applied = sink.applied().map_err(UpdateError::Sink)?;
+        self.recover(replication, sink, applied)?;
+        let mut at = self.position()?;
         let mut total = UpdateStats {
             sequence: at.sequence.cast_signed(),
             ..UpdateStats::default()
@@ -237,29 +210,31 @@ impl State {
         })
     }
 
-    /// Finishes what an update left half done, if it did.
+    /// Checks that the sink is where the state is, and finishes what an update left half done, if it did.
     fn recover<S: Sink>(
         &mut self,
         replication: &Replication,
         sink: &mut S,
+        applied: Option<Applied>,
     ) -> Result<(), UpdateError<S::Error>> {
+        let meta = self.meta()?;
+        let revision = meta.position.revision;
+        let journal_revision = meta.journal.as_ref().map(|j| j.revision);
+        let has = sink_has_batch(applied, meta.position.id, revision, journal_revision)?;
         if !self.pending {
             return Ok(());
         }
-        let meta = self.meta()?;
-        let revision = meta.position.revision;
         if self.store.stamp() < revision {
             // The batch is in `state.redb`; its locations were not committed in the node file
             let (changes, _) = read_diffs(replication, meta.first..=meta.position.sequence)?;
             set_locations(&mut self.store, &changes)?;
-            self.store.commit(revision).map_err(StateError::from)?;
+            self.store.commit(revision).map_err(StateStoreError::from)?;
             info!(revision, "brought the node file up to the state");
         }
         if let Some(journal) = meta.journal {
             for &(id, old) in &journal.old {
                 put_location(&mut self.store, id, old)?;
             }
-            let has = sink.applied().map_err(UpdateError::Sink)? == Some(journal.revision);
             info!(
                 revision = journal.revision,
                 sink_has_it = has,
@@ -301,7 +276,7 @@ impl State {
                 last,
                 old,
             };
-            meta::write_journal(&self.db, &journal).map_err(StateError::from)?;
+            meta::write_journal(&self.db, &journal)?;
         }
         self.pending = true;
         self.crash_point(1)?;
@@ -310,22 +285,23 @@ impl State {
         }
         self.crash_point(2)?;
 
-        let txn = self.db.begin_write().map_err(StateError::from)?;
-        let written = write_batch(&txn, &changes, &moved, self.tags, &self.area_rules)
-            .map_err(StateError::from)?;
+        let txn = self.db.begin_write().map_err(StateStoreError::from)?;
+        let written = write_batch(&txn, &changes, &moved, self.tags)?;
         let mut at = self.position()?;
         at.revision = revision;
         at.sequence = last;
         at.timestamp = timestamp;
-        meta::set_position(&txn, &at, first).map_err(StateError::from)?;
+        meta::set_position(&txn, &at, first)?;
         self.crash_point(3)?;
         if !again.is_some_and(|(_, has)| has) {
+            let snapshot = WriteSnapshot::new(&txn);
             let reader = Reader {
                 store: &self.store,
-                snapshot: Snap::Write(&txn),
+                snapshot: Snap::Write(&snapshot),
                 tags: self.tags,
             };
             sink.apply(&Batch {
+                id: at.id,
                 revision,
                 sequences,
                 timestamp,
@@ -337,9 +313,9 @@ impl State {
             .map_err(UpdateError::Sink)?;
         }
         self.crash_point(4)?;
-        txn.commit().map_err(StateError::from)?;
+        txn.commit().map_err(StateStoreError::from)?;
         self.crash_point(5)?;
-        self.store.commit(revision).map_err(StateError::from)?;
+        self.store.commit(revision).map_err(StateStoreError::from)?;
         self.pending = false;
         debug!(
             secs = t.elapsed().as_secs_f32(),
@@ -359,10 +335,10 @@ impl State {
 
     /// Fails as a crash after `step` would, if a test asked it to.
     #[cfg(test)]
-    fn crash_point(&mut self, step: u8) -> Result<(), StateError> {
+    fn crash_point(&mut self, step: u8) -> Result<(), StateStoreError> {
         if self.crash_after == Some(step) {
             self.crash_after = None;
-            return Err(StateError::Injected(step));
+            return Err(StateStoreError::Injected(step));
         }
         Ok(())
     }
@@ -373,7 +349,35 @@ impl State {
         clippy::unnecessary_wraps,
         reason = "the same as the test build's"
     )]
-    fn crash_point(&mut self, _step: u8) -> Result<(), StateError> {
+    fn crash_point(&mut self, _step: u8) -> Result<(), StateStoreError> {
         Ok(())
+    }
+}
+
+/// Whether the sink already has the batch a crash left unfinished, from what it says it has applied; an error if it
+/// follows another state or is not at the state's revision, or at its unfinished batch's.
+fn sink_has_batch(
+    applied: Option<Applied>,
+    id: i64,
+    revision: u64,
+    journal: Option<u64>,
+) -> Result<bool, StateStoreError> {
+    let Some(applied) = applied else {
+        return Ok(false);
+    };
+    if applied.id != id {
+        return Err(StateStoreError::SinkOfOtherState {
+            sink: applied.id,
+            state: id,
+        });
+    }
+    match journal {
+        Some(j) if applied.revision == j => Ok(true),
+        _ if applied.revision == revision => Ok(false),
+        _ => Err(StateStoreError::SinkOutOfStep {
+            sink: applied.revision,
+            state: revision,
+            journal,
+        }),
     }
 }

@@ -2,17 +2,15 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
-use osmflow::PbfError;
 use osmflow::nodes::NodeStoreError;
 use osmflow::osc::OscError;
-
-use crate::FillError;
+use osmflow::{PbfError, Timestamp};
 
 /// An error of the state: of importing into it, reading it, or applying diffs to it.
 ///
-/// Not [`osmflow::osc::StateError`], which is a damaged `state.txt` file of a replication stream.
+/// Those about files that do not fit together, or a damaged `state.redb`, are cured by importing again.
 #[derive(Debug, thiserror::Error)]
-pub enum StateError {
+pub enum StateStoreError {
     /// Reading the PBF file failed.
     #[error(transparent)]
     Pbf(#[from] PbfError),
@@ -25,47 +23,179 @@ pub enum StateError {
     /// `state.redb` failed.
     #[error("state.redb: {0}")]
     Db(#[from] redb::Error),
+    /// Another I/O error.
+    #[error(transparent)]
+    Io(#[from] io::Error),
     /// A file is missing: the state is made by an import.
     #[error("{path} does not exist; import again", path = .0.display())]
     Missing(PathBuf),
-    /// The files do not fit together, as the message says, and an import makes them again.
-    #[error("{0}")]
-    Mismatch(String),
+    /// `state.redb` has no record of an import that finished.
+    #[error("the import into {path} did not finish; import again", path = .0.display())]
+    NotImported(PathBuf),
+    /// `state.redb` is in another format than this version reads.
+    #[error("state.redb has format {found}, but this osmflow-state reads {expected}; import again")]
+    Format {
+        /// The format the file has.
+        found: u64,
+        /// The format this version reads.
+        expected: u64,
+    },
+    /// The node file was made by another import than `state.redb`.
+    #[error(
+        "the node file has identity {nodes:?}, but state.redb has {state}: they are of different imports; import again"
+    )]
+    NodesOfOtherImport {
+        /// The state's identity.
+        state: i64,
+        /// The node file's, none if it has none or a damaged one.
+        nodes: Option<i64>,
+    },
+    /// The node file is at a later revision than `state.redb`, as after restoring `state.redb` from a backup.
+    #[error("the node file is at revision {nodes}, ahead of state.redb's {state}; import again")]
+    NodesAhead {
+        /// The node file's revision.
+        nodes: u64,
+        /// The state's revision.
+        state: u64,
+    },
+    /// The node file is more than one revision behind `state.redb`, as after restoring the node file from a backup;
+    /// one revision behind is what a crash between the two commits leaves, which an update repairs.
+    #[error("the node file is at revision {nodes}, behind state.redb's {state}; import again")]
+    NodesBehind {
+        /// The node file's revision.
+        nodes: u64,
+        /// The state's revision.
+        state: u64,
+    },
+    /// The journal of an unfinished batch is not of the batch after the state's revision.
+    #[error("the journal is of revision {journal}, but the batch after revision {state} is {}", .state + 1)]
+    JournalRevision {
+        /// The revision the journal is of.
+        journal: u64,
+        /// The state's revision.
+        state: u64,
+    },
+    /// A value in `state.redb` cannot be read as what its table keeps.
+    #[error("state.redb is damaged: table {table}, key {key}; import again")]
+    Damaged {
+        /// The table's name.
+        table: &'static str,
+        /// The key of the block, or of the member in the member index, that cannot be read; or the ID of the
+        /// object whose record cannot be read.
+        key: u64,
+    },
+    /// An entry of the `meta` table cannot be read.
+    #[error("state.redb is damaged: meta entry {entry}; import again")]
+    DamagedMeta {
+        /// The entry's name.
+        entry: &'static str,
+    },
+    /// The replication stream ends before the state's sequence, so it is not the data's stream.
+    #[error(
+        "the replication stream ends at diff {latest}, before the data's {sequence}: it is not the stream of this data{}",
+        named(.url.as_deref())
+    )]
+    StreamEndsBefore {
+        /// The stream's latest sequence.
+        latest: u64,
+        /// The state's sequence.
+        sequence: u64,
+        /// The stream the state follows, if it names one.
+        url: Option<String>,
+    },
+    /// The replication stream's diff at the state's sequence has another time, so it is not the data's stream.
+    #[error(
+        "the replication stream's diff {sequence} is at {stream}, but the data's is at {state}: it is not the stream of \
+         this data{}",
+        named(.url.as_deref())
+    )]
+    StreamTimeDiffers {
+        /// The state's sequence.
+        sequence: u64,
+        /// The time of the stream's diff.
+        stream: Timestamp,
+        /// The state's time.
+        state: Timestamp,
+        /// The stream the state follows, if it names one.
+        url: Option<String>,
+    },
+    /// The sequence given for an import is after the PBF header's, so diffs would be skipped.
+    #[error(
+        "the header says the file is up to diff {header}, so diffs {} to {given} would be skipped; give sequence \
+         {header} or earlier",
+        .header + 1
+    )]
+    SequenceAfterHeader {
+        /// The sequence given.
+        given: u64,
+        /// The header's.
+        header: u64,
+    },
+    /// The sequence given for an import is after the last diff that is certain to be in the file.
+    #[error(
+        "the file has the changes made up to {file_time}, and a change can show in a diff {delay_minutes} minutes \
+         after it is made, so diffs {} to {given} may have changes it does not have; give sequence {bound} or earlier",
+        .bound + 1
+    )]
+    SequenceAfterFile {
+        /// The sequence given.
+        given: u64,
+        /// The last sequence the file is known to have.
+        bound: u64,
+        /// The file's timestamp.
+        file_time: Timestamp,
+        /// How long after the change a diff may show it, in minutes.
+        delay_minutes: u64,
+    },
+    /// The import has no sequence to start from: the header gives none, and there is no stream and file time to find it.
+    #[error(
+        "the header gives no replication sequence, and there is no stream and timestamp to find it from; give the \
+         replication stream (the file has a timestamp: {has_time}), or the sequence"
+    )]
+    NoSequence {
+        /// Whether the file has a timestamp, so a stream would find the sequence.
+        has_time: bool,
+    },
+    /// The sink was filled by another state.
+    #[error("the sink follows the state {sink}, not this one, {state}")]
+    SinkOfOtherState {
+        /// The identity the sink has.
+        sink: i64,
+        /// The state's identity.
+        state: i64,
+    },
+    /// The sink is at a revision the next batch does not follow.
+    #[error(
+        "the sink is at revision {sink}, but the state is at {state} and its unfinished batch is {journal:?}; the sink \
+         is out of step"
+    )]
+    SinkOutOfStep {
+        /// The revision the sink has.
+        sink: u64,
+        /// The state's revision.
+        state: u64,
+        /// The revision of the batch a crash left unfinished, if one is.
+        journal: Option<u64>,
+    },
     /// An update failed or was cut short in the middle of a batch: the state cannot be read until the next
     /// [`State::update`](crate::State::update) finishes the batch.
     #[error("an update was interrupted; run `update` to finish it before reading the state")]
     Interrupted,
-    /// Another I/O error.
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    /// The data, the replication stream and what the caller gave do not fit together, as the message says.
-    #[error("{0}")]
-    Input(String),
     /// A crash made by a test.
     #[cfg(test)]
     #[error("injected failure after step {0}")]
     Injected(u8),
 }
 
-impl StateError {
-    pub(crate) fn input(msg: impl Into<String>) -> Self {
-        Self::Input(msg.into())
-    }
+/// How the messages name a stream.
+fn named(url: Option<&str>) -> String {
+    url.map_or_else(String::new, |u| format!(", {u}"))
 }
 
-impl From<FillError> for StateError {
-    fn from(e: FillError) -> Self {
-        match e {
-            FillError::Pairs(e) => Self::Io(e),
-            FillError::Index(e) => Self::Db(e),
-        }
-    }
-}
-
-impl From<StateError> for PbfError {
+impl From<StateStoreError> for PbfError {
     /// For a pass over a PBF file that fills a state: the file's error stays, and any other becomes an I/O error.
-    fn from(e: StateError) -> Self {
-        let StateError::Pbf(e) = e else {
+    fn from(e: StateStoreError) -> Self {
+        let StateStoreError::Pbf(e) = e else {
             return Self::Io(io::Error::other(e));
         };
         e
@@ -78,7 +208,7 @@ impl From<StateError> for PbfError {
 pub enum UpdateError<E: Error + 'static> {
     /// Reading the stream or the state, or writing the state, failed.
     #[error(transparent)]
-    State(#[from] StateError),
+    State(#[from] StateStoreError),
     /// The sink failed. The batch is not kept: the next update runs it again.
     #[error("the sink failed: {0}")]
     Sink(#[source] E),
@@ -98,7 +228,7 @@ impl<E: Error + 'static> From<redb::Error> for UpdateError<E> {
 
 macro_rules! from_redb {
     ($($t:ty),*) => {$(
-        impl From<$t> for StateError {
+        impl From<$t> for StateStoreError {
             fn from(e: $t) -> Self {
                 Self::Db(e.into())
             }

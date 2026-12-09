@@ -1,12 +1,13 @@
 //! The `meta` table: the state's format, identity, revision, place in its replication stream, the options it was made
 //! with, and the journal of a batch in progress.
 
-use osmflow::{Location, Timestamp};
+use osmflow::{Location, Timestamp, varint};
 use redb::{
     Database, ReadableDatabase as _, ReadableTable, TableDefinition, TableError, WriteTransaction,
 };
 
-use crate::varint::{read_varint, unzigzag, varint, zigzag};
+use crate::StateStoreError;
+use crate::cursor::Cursor;
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
@@ -53,16 +54,17 @@ pub(crate) struct Journal {
 impl Journal {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for v in [self.revision, self.first, self.last, self.old.len() as u64] {
-            varint(&mut out, v);
+        for v in [self.revision, self.first, self.last] {
+            varint::write(&mut out, v);
         }
+        varint::write(&mut out, self.old.len() as u64);
         for &(id, loc) in &self.old {
-            varint(&mut out, id);
+            varint::write(&mut out, id);
             match loc {
                 Some(l) => {
                     out.push(1);
-                    varint(&mut out, zigzag(l.lat.into()));
-                    varint(&mut out, zigzag(l.lon.into()));
+                    varint::write(&mut out, varint::zigzag(l.lat.into()));
+                    varint::write(&mut out, varint::zigzag(l.lon.into()));
                 }
                 None => out.push(0),
             }
@@ -70,43 +72,54 @@ impl Journal {
         out
     }
 
-    fn decode(mut b: &[u8]) -> Self {
-        let [revision, first, last, count] = [(); 4].map(|()| read_varint(&mut b));
-        let old = (0..count)
+    /// The journal `encode` wrote; none if the bytes are damaged.
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut b = Cursor::new(bytes);
+        let (revision, first, last) = (b.varint()?, b.varint()?, b.varint()?);
+        let old = (0..b.count()?)
             .map(|_| {
-                let id = read_varint(&mut b);
-                let some = b.first().is_some_and(|&f| f == 1);
-                b = b.get(1..).unwrap_or_default();
-                let loc = some.then(|| {
-                    let [y, x] = [(); 2].map(|()| unzigzag(read_varint(&mut b)));
-                    Location::new(
-                        i32::try_from(y).unwrap_or_default(),
-                        i32::try_from(x).unwrap_or_default(),
-                    )
-                });
-                (id, loc)
+                let id = b.varint()?;
+                let loc = match b.byte()? {
+                    0 => None,
+                    1 => {
+                        let y = i32::try_from(b.signed()?).ok()?;
+                        let x = i32::try_from(b.signed()?).ok()?;
+                        Some(Location::new(y, x))
+                    }
+                    _ => return None,
+                };
+                Some((id, loc))
             })
-            .collect();
-        Self {
+            .collect::<Option<_>>()?;
+        b.is_empty().then_some(Self {
             revision,
             first,
             last,
             old,
-        }
+        })
     }
+}
+
+fn damaged(entry: &'static str) -> StateStoreError {
+    StateStoreError::DamagedMeta { entry }
 }
 
 fn number(
     table: &impl ReadableTable<&'static str, &'static [u8]>,
-    key: &str,
-) -> Result<Option<u64>, redb::Error> {
-    Ok(table
+    key: &'static str,
+) -> Result<Option<u64>, StateStoreError> {
+    table
         .get(key)?
-        .map(|v| u64::from_le_bytes(v.value().try_into().unwrap_or_default())))
+        .map(|v| {
+            <[u8; 8]>::try_from(v.value())
+                .map(u64::from_le_bytes)
+                .map_err(|_| damaged(key))
+        })
+        .transpose()
 }
 
 /// Reads `meta`; none if the table or its format entry is missing, as when an import did not finish.
-pub(crate) fn read(db: &Database) -> Result<Option<(u64, Meta)>, redb::Error> {
+pub(crate) fn read(db: &Database) -> Result<Option<(u64, Meta)>, StateStoreError> {
     let txn = db.begin_read()?;
     let table = match txn.open_table(META) {
         Ok(t) => t,
@@ -116,12 +129,16 @@ pub(crate) fn read(db: &Database) -> Result<Option<(u64, Meta)>, redb::Error> {
     let Some(format) = number(&table, "format")? else {
         return Ok(None);
     };
-    let n = |key| number(&table, key).map(Option::unwrap_or_default);
+    let n = |key| number(&table, key)?.ok_or_else(|| damaged(key));
     let timestamp = number(&table, "timestamp")?.map(|t| Timestamp::from_millis(t.cast_signed()));
     let url = table
         .get("url")?
-        .map(|v| String::from_utf8_lossy(v.value()).into_owned());
-    let journal = table.get("journal")?.map(|v| Journal::decode(v.value()));
+        .map(|v| String::from_utf8(v.value().to_vec()).map_err(|_| damaged("url")))
+        .transpose()?;
+    let journal = table
+        .get("journal")?
+        .map(|v| Journal::decode(v.value()).ok_or_else(|| damaged("journal")))
+        .transpose()?;
     let meta = Meta {
         position: Position {
             id: n("id")?.cast_signed(),
@@ -137,7 +154,7 @@ pub(crate) fn read(db: &Database) -> Result<Option<(u64, Meta)>, redb::Error> {
     Ok(Some((format, meta)))
 }
 
-fn put(txn: &WriteTransaction, entries: &[(&str, Option<Vec<u8>>)]) -> Result<(), redb::Error> {
+fn put(txn: &WriteTransaction, entries: &[(&str, Option<Vec<u8>>)]) -> Result<(), StateStoreError> {
     let mut table = txn.open_table(META)?;
     for (key, value) in entries {
         match value {
@@ -153,7 +170,7 @@ fn le(v: u64) -> Vec<u8> {
 }
 
 /// Writes everything, as the import's last step does: the state is whole once this commits.
-pub(crate) fn write_all(txn: &WriteTransaction, meta: &Meta) -> Result<(), redb::Error> {
+pub(crate) fn write_all(txn: &WriteTransaction, meta: &Meta) -> Result<(), StateStoreError> {
     let p = &meta.position;
     put(
         txn,
@@ -172,7 +189,7 @@ pub(crate) fn set_position(
     txn: &WriteTransaction,
     p: &Position,
     first: u64,
-) -> Result<(), redb::Error> {
+) -> Result<(), StateStoreError> {
     put(
         txn,
         &[
@@ -189,7 +206,7 @@ pub(crate) fn set_position(
 }
 
 /// Commits the journal of a batch about to start.
-pub(crate) fn write_journal(db: &Database, journal: &Journal) -> Result<(), redb::Error> {
+pub(crate) fn write_journal(db: &Database, journal: &Journal) -> Result<(), StateStoreError> {
     let txn = db.begin_write()?;
     put(&txn, &[("journal", Some(journal.encode()))])?;
     txn.commit()?;
