@@ -1,0 +1,16 @@
+[package]
+name = "osmflow-testkit"
+version = "0.0.0"
+description = "Writers of the files that osmflow's tests read: protobuf messages, PBF files and replication streams"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Only `osmflow::varint`: a dependency of osmflow's own dev-dependencies is a cycle Cargo allows
+osmflow = { workspace = true }
+
+[lints]
+workspace = true

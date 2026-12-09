@@ -17,111 +17,25 @@ use std::path::Path;
 use std::{env, fs};
 
 use flate2::write::ZlibEncoder;
-
-/// A protobuf message being written.
-#[derive(Default)]
-struct Pb(Vec<u8>);
-
-impl Pb {
-    fn varint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.0.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        self.0.push(v as u8);
-    }
-
-    fn uint(&mut self, field: u32, v: u64) -> &mut Self {
-        self.varint(u64::from(field << 3));
-        self.varint(v);
-        self
-    }
-
-    fn int(&mut self, field: u32, v: i64) -> &mut Self {
-        self.uint(field, v as u64)
-    }
-
-    fn sint(&mut self, field: u32, v: i64) -> &mut Self {
-        self.uint(field, zigzag(v))
-    }
-
-    fn bytes(&mut self, field: u32, b: &[u8]) -> &mut Self {
-        self.varint(u64::from(field << 3 | 2));
-        self.varint(b.len() as u64);
-        self.0.extend_from_slice(b);
-        self
-    }
-
-    fn msg(&mut self, field: u32, m: &Self) -> &mut Self {
-        self.bytes(field, &m.0)
-    }
-
-    /// A packed array of varints.
-    fn packed(&mut self, field: u32, values: &[u64]) -> &mut Self {
-        let mut p = Self::default();
-        for &v in values {
-            p.varint(v);
-        }
-        self.bytes(field, &p.0)
-    }
-
-    /// The same values, one varint field each: the unpacked form, which the format allows for a packed field.
-    fn unpacked(&mut self, field: u32, values: &[u64]) -> &mut Self {
-        for &v in values {
-            self.uint(field, v);
-        }
-        self
-    }
-}
-
-fn zigzag(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
-
-/// Delta-coded, zigzag-encoded values.
-fn deltas(values: &[i64]) -> Vec<u64> {
-    let mut prev = 0i64;
-    values
-        .iter()
-        .map(|&v| {
-            let d = v.wrapping_sub(prev);
-            prev = v;
-            zigzag(d)
-        })
-        .collect()
-}
+use osmflow::varint;
+use osmflow_testkit::{Msg, deltas, file, raw_blob};
 
 fn ints(values: &[i64]) -> Vec<u64> {
     values.iter().map(|&v| v as u64).collect()
 }
 
-/// A raw (uncompressed) `Blob`.
-fn raw_blob(data: &[u8]) -> Pb {
-    let mut b = Pb::default();
-    b.bytes(1, data).uint(2, data.len() as u64);
-    b
-}
-
 /// A zlib blob of `data`, its size first, as osmium writes it.
-fn zlib_blob(data: &[u8]) -> Pb {
+fn zlib_blob(data: &[u8]) -> Msg {
     let mut z = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(data).unwrap();
-    let mut b = Pb::default();
+    let mut b = Msg::default();
     b.uint(2, data.len() as u64).bytes(3, &z.finish().unwrap());
     b
 }
 
+/// The number at `b[*p..]`, which the file's framing keeps below the size of the file.
 fn read_varint(b: &[u8], p: &mut usize) -> usize {
-    let (mut v, mut shift) = (0, 0);
-    loop {
-        let byte = b[*p];
-        *p += 1;
-        v |= usize::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            return v;
-        }
-        shift += 7;
-    }
+    usize::try_from(varint::read(b, p).unwrap()).unwrap()
 }
 
 /// The same file with every blob compressed with zlib, as `file` frames them from `raw_blob`s.
@@ -150,27 +64,12 @@ fn zlib_file(raw: &[u8]) -> Vec<u8> {
     file(&blobs)
 }
 
-/// A file: each blob framed with its 4-byte length and `BlobHeader`.
-fn file(blobs: &[(&str, Pb)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (kind, blob) in blobs {
-        let mut header = Pb::default();
-        header
-            .bytes(1, kind.as_bytes())
-            .uint(3, blob.0.len() as u64);
-        out.extend_from_slice(&u32::try_from(header.0.len()).unwrap().to_be_bytes());
-        out.extend_from_slice(&header.0);
-        out.extend_from_slice(&blob.0);
-    }
-    out
-}
-
-fn header(required: &[&str]) -> (&'static str, Pb) {
+fn header(required: &[&str]) -> (&'static str, Msg) {
     header_with(required, &[])
 }
 
-fn header_with(required: &[&str], optional: &[&str]) -> (&'static str, Pb) {
-    let mut h = Pb::default();
+fn header_with(required: &[&str], optional: &[&str]) -> (&'static str, Msg) {
+    let mut h = Msg::default();
     for f in required {
         h.bytes(4, f.as_bytes());
     }
@@ -182,8 +81,8 @@ fn header_with(required: &[&str], optional: &[&str]) -> (&'static str, Pb) {
 }
 
 /// A plain node, after the dense ones in ID order.
-fn plain_node(id: i64) -> Pb {
-    let mut n = Pb::default();
+fn plain_node(id: i64) -> Msg {
+    let mut n = Msg::default();
     n.sint(1, id)
         .packed(2, &[3])
         .packed(3, &[4])
@@ -202,8 +101,8 @@ const STRINGS: [&str; 7] = [
     "user_a",
 ];
 
-fn strings() -> Pb {
-    let mut s = Pb::default();
+fn strings() -> Msg {
+    let mut s = Msg::default();
     for v in STRINGS {
         s.bytes(1, v.as_bytes());
     }
@@ -211,8 +110,8 @@ fn strings() -> Pb {
 }
 
 /// A block: the string table, then the groups.
-fn block(groups: &[Pb], extra: impl FnOnce(&mut Pb)) -> (&'static str, Pb) {
-    let mut b = Pb::default();
+fn block(groups: &[Msg], extra: impl FnOnce(&mut Msg)) -> (&'static str, Msg) {
+    let mut b = Msg::default();
     b.msg(1, &strings());
     for g in groups {
         b.msg(2, g);
@@ -222,13 +121,13 @@ fn block(groups: &[Pb], extra: impl FnOnce(&mut Pb)) -> (&'static str, Pb) {
 }
 
 /// Writes a packed field's values: packed, unpacked or split.
-type Pack = fn(&mut Pb, u32, &[u64]);
+type Pack = fn(&mut Msg, u32, &[u64]);
 
 /// Dense metadata for `n` nodes: versions 1.., timestamps 1000 s apart, changeset 7, user 6 ("`user_a`").
-fn dense_info(n: usize, pack: Pack) -> Pb {
+fn dense_info(n: usize, pack: Pack) -> Msg {
     let versions: Vec<i64> = (1..=n as i64).collect();
     let times: Vec<i64> = (0..n as i64).map(|i| 1_600_000_000 + i * 1000).collect();
-    let mut i = Pb::default();
+    let mut i = Msg::default();
     pack(&mut i, 1, &ints(&versions));
     pack(&mut i, 2, &deltas(&times));
     pack(&mut i, 3, &deltas(&vec![7; n]));
@@ -237,8 +136,8 @@ fn dense_info(n: usize, pack: Pack) -> Pb {
     i
 }
 
-fn info() -> Pb {
-    let mut i = Pb::default();
+fn info() -> Msg {
+    let mut i = Msg::default();
     i.uint(1, 3)
         .uint(2, 1_600_000_000)
         .uint(3, 7)
@@ -247,8 +146,8 @@ fn info() -> Pb {
     i
 }
 
-fn way(id: i64, refs: &[i64], pack: Pack) -> Pb {
-    let mut w = Pb::default();
+fn way(id: i64, refs: &[i64], pack: Pack) -> Msg {
+    let mut w = Msg::default();
     w.int(1, id);
     pack(&mut w, 2, &[1]);
     pack(&mut w, 3, &[2]);
@@ -257,8 +156,8 @@ fn way(id: i64, refs: &[i64], pack: Pack) -> Pb {
     w
 }
 
-fn relation(id: i64, way: i64, pack: Pack) -> Pb {
-    let mut r = Pb::default();
+fn relation(id: i64, way: i64, pack: Pack) -> Msg {
+    let mut r = Msg::default();
     r.int(1, id);
     pack(&mut r, 2, &[3]);
     pack(&mut r, 3, &[4]);
@@ -273,8 +172,8 @@ const IDS: [i64; 3] = [1, 2, 3];
 const LATS: [i64; 3] = [400_000_000, 400_000_100, 399_999_900];
 const LONS: [i64; 3] = [-740_000_000, -740_000_200, -739_999_800];
 
-fn dense(pack: Pack) -> Pb {
-    let mut d = Pb::default();
+fn dense(pack: Pack) -> Msg {
+    let mut d = Msg::default();
     pack(&mut d, 1, &deltas(&IDS));
     d.msg(5, &dense_info(3, pack));
     pack(&mut d, 8, &deltas(&LATS));
@@ -283,24 +182,24 @@ fn dense(pack: Pack) -> Pb {
     d
 }
 
-fn group(field: u32, items: &[Pb]) -> Pb {
-    let mut g = Pb::default();
+fn group(field: u32, items: &[Msg]) -> Msg {
+    let mut g = Msg::default();
     for item in items {
         g.msg(field, item);
     }
     g
 }
 
-fn packed(p: &mut Pb, field: u32, values: &[u64]) {
+fn packed(p: &mut Msg, field: u32, values: &[u64]) {
     p.packed(field, values);
 }
 
-fn unpacked(p: &mut Pb, field: u32, values: &[u64]) {
+fn unpacked(p: &mut Msg, field: u32, values: &[u64]) {
     p.unpacked(field, values);
 }
 
 /// Each packed field in two parts: the first value, then the rest.
-fn split(p: &mut Pb, field: u32, values: &[u64]) {
+fn split(p: &mut Msg, field: u32, values: &[u64]) {
     let (a, b) = values.split_at(values.len().min(1));
     p.packed(field, a);
     if !b.is_empty() {
@@ -326,7 +225,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ];
 
     // One block with every kind of group, plain nodes included.
-    let mut plain = Pb::default();
+    let mut plain = Msg::default();
     plain
         .sint(1, 5)
         .packed(2, &[3])
@@ -352,7 +251,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
 
     // Non-default granularity (1000 nanodegrees, so the stored values are a tenth of the usual), offsets and date
     // granularity.
-    let mut coarse = Pb::default();
+    let mut coarse = Msg::default();
     let tenth = |v: &[i64]| v.iter().map(|x| x / 10).collect::<Vec<_>>();
     coarse
         .packed(1, &deltas(&IDS))
@@ -371,7 +270,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ));
 
     // Negative IDs, as editors write for new objects.
-    let mut neg = Pb::default();
+    let mut neg = Msg::default();
     neg.packed(1, &deltas(&[-1, -2, -3]))
         .packed(8, &deltas(&LATS))
         .packed(9, &deltas(&LONS));
@@ -387,7 +286,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
 
     // Compression osmflow rejects: the data is not decompressed, so it need not be real zstd or lzma.
     for (name, field) in [("zstd.osm.pbf", 7), ("lzma.osm.pbf", 4)] {
-        let mut blob = Pb::default();
+        let mut blob = Msg::default();
         blob.bytes(field, b"not decompressed").uint(2, 100);
         all.push((
             name,
@@ -407,7 +306,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     all.push(("header_too_large.osm.pbf", big));
 
     // A raw blob whose declared size is not its length.
-    let mut wrong = Pb::default();
+    let mut wrong = Msg::default();
     wrong.bytes(1, b"abc").uint(2, 999);
     all.push((
         "raw_size_mismatch.osm.pbf",
@@ -415,7 +314,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ));
 
     // A tag key beyond the string table.
-    let mut bad = Pb::default();
+    let mut bad = Msg::default();
     bad.int(1, 10)
         .packed(2, &[99])
         .packed(3, &[2])
@@ -429,7 +328,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ));
 
     // Dense tags for two nodes, where there are three.
-    let mut short = Pb::default();
+    let mut short = Msg::default();
     short
         .packed(1, &deltas(&IDS))
         .packed(8, &deltas(&LATS))
@@ -450,7 +349,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ));
 
     // Dense tags ending with a key that has no value.
-    let mut lone = Pb::default();
+    let mut lone = Msg::default();
     lone.packed(1, &deltas(&IDS[..1]))
         .packed(8, &deltas(&LATS[..1]))
         .packed(9, &deltas(&LONS[..1]))
@@ -468,7 +367,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
         ("bad_member_type.osm.pbf", 5, 7),
         ("negative_role.osm.pbf", (-1i64) as u64, 1),
     ] {
-        let mut r = Pb::default();
+        let mut r = Msg::default();
         r.int(1, 20)
             .packed(8, &[role])
             .packed(9, &deltas(&[10]))
@@ -483,7 +382,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     }
 
     // A way with three refs and two locations.
-    let mut short_locs = Pb::default();
+    let mut short_locs = Msg::default();
     short_locs
         .int(1, 10)
         .packed(8, &deltas(&IDS))
@@ -523,13 +422,13 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     let (changesets, uids, users) = (deltas(&[7; 3]), deltas(&[42; 3]), deltas(&[6; 3]));
     let dense_part = |nodes: Range<usize>, keys_vals: &[u64]| {
         let r = || nodes.clone();
-        let mut info = Pb::default();
+        let mut info = Msg::default();
         info.packed(1, &versions[r()])
             .packed(2, &times[r()])
             .packed(3, &changesets[r()])
             .packed(4, &uids[r()])
             .packed(5, &users[r()]);
-        let mut d = Pb::default();
+        let mut d = Msg::default();
         d.packed(1, &ids[r()])
             .msg(5, &info)
             .packed(8, &latitudes[r()])
@@ -537,13 +436,13 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
             .packed(10, keys_vals);
         d
     };
-    let (mut info_a, mut info_b) = (Pb::default(), Pb::default());
+    let (mut info_a, mut info_b) = (Msg::default(), Msg::default());
     info_a.packed(1, &versions).packed(2, &times);
     info_b
         .packed(3, &changesets)
         .packed(4, &uids)
         .packed(5, &users);
-    let mut split_info = Pb::default();
+    let mut split_info = Msg::default();
     split_info
         .packed(1, &ids)
         .msg(5, &info_a)
@@ -551,10 +450,10 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
         .packed(8, &latitudes)
         .packed(9, &longitudes)
         .packed(10, &[1, 2, 0, 0, 3, 4, 0]);
-    let (mut info_1, mut info_2) = (Pb::default(), Pb::default());
+    let (mut info_1, mut info_2) = (Msg::default(), Msg::default());
     info_1.uint(1, 3).uint(2, 1_600_000_000);
     info_2.uint(3, 7).uint(4, 42).uint(5, 6);
-    let mut split_way = Pb::default();
+    let mut split_way = Msg::default();
     split_way
         .int(1, 10)
         .packed(2, &[1])
@@ -595,15 +494,15 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
 
     // Metadata with no user, in a block whose string table is empty: the user is the empty string, not an index
     // outside the table.
-    let mut anonymous = Pb::default();
+    let mut anonymous = Msg::default();
     anonymous.uint(1, 2).uint(2, 1_600_000_000).uint(3, 7);
-    let mut anonymous_way = Pb::default();
+    let mut anonymous_way = Msg::default();
     anonymous_way
         .int(1, 10)
         .msg(4, &anonymous)
         .packed(8, &deltas(&IDS));
-    let mut data = Pb::default();
-    data.msg(1, &Pb::default())
+    let mut data = Msg::default();
+    data.msg(1, &Msg::default())
         .msg(2, &group(3, &[anonymous_way]));
     all.push((
         "info_without_user.osm.pbf",
@@ -611,15 +510,15 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     ));
 
     // A string table entry that is not UTF-8, used as a tag value.
-    let mut table = Pb::default();
+    let mut table = Msg::default();
     table.bytes(1, b"").bytes(1, b"name").bytes(1, b"\xff");
-    let mut bad_way = Pb::default();
+    let mut bad_way = Msg::default();
     bad_way
         .int(1, 10)
         .packed(2, &[1])
         .packed(3, &[2])
         .packed(8, &deltas(&IDS));
-    let mut data = Pb::default();
+    let mut data = Msg::default();
     data.msg(1, &table).msg(2, &group(3, &[bad_way]));
     all.push((
         "invalid_utf8.osm.pbf",
@@ -700,25 +599,25 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
                 .collect()
         })
         .collect();
-    let big = |groups: &[Pb]| {
+    let big = |groups: &[Msg]| {
         let mut table = strings();
         for v in &extra {
             table.bytes(1, v.as_bytes());
         }
-        let mut b = Pb::default();
+        let mut b = Msg::default();
         b.msg(1, &table);
         for g in groups {
             b.msg(2, g);
         }
         ("OSMData", zlib_blob(&b.0))
     };
-    let ways: Vec<Pb> = (0..4000)
+    let ways: Vec<Msg> = (0..4000)
         .map(|i| {
             let refs: Vec<i64> = (0..10).map(|_| 1 + random(1 << 40) as i64).collect();
             way(100 + i, &refs, packed)
         })
         .collect();
-    let small = |groups: &[Pb]| {
+    let small = |groups: &[Msg]| {
         let (kind, raw) = block(groups, |_| {});
         let mut p = 1;
         let len = read_varint(&raw.0, &mut p);
@@ -748,14 +647,14 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
     }
 
     // A string table with a key twice, as no writer makes it but the format allows: each way uses another copy.
-    let mut table = Pb::default();
+    let mut table = Msg::default();
     for v in ["", "name", "first", "name", "second"] {
         table.bytes(1, v.as_bytes());
     }
-    let ways: Vec<Pb> = [(10, 1, 2), (11, 3, 4)]
+    let ways: Vec<Msg> = [(10, 1, 2), (11, 3, 4)]
         .iter()
         .map(|&(id, key, value)| {
-            let mut way = Pb::default();
+            let mut way = Msg::default();
             way.int(1, id)
                 .packed(2, &[key])
                 .packed(3, &[value])
@@ -763,7 +662,7 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
             way
         })
         .collect();
-    let mut data = Pb::default();
+    let mut data = Msg::default();
     data.msg(1, &table).msg(2, &group(3, &ways));
     all.push((
         "duplicate_strings.osm.pbf",
@@ -772,16 +671,16 @@ fn build_all() -> Vec<(&'static str, Vec<u8>)> {
 
     // A zlib block whose string table goes on after its group, as the format allows, since protobuf merges a
     // message's occurrences: the way's tag is in the later part, which a peek at the block's start does not see.
-    let (mut first, mut rest) = (Pb::default(), Pb::default());
+    let (mut first, mut rest) = (Msg::default(), Msg::default());
     first.bytes(1, b"").bytes(1, b"building");
     rest.bytes(1, b"highway").bytes(1, b"primary");
-    let mut tagged = Pb::default();
+    let mut tagged = Msg::default();
     tagged
         .int(1, 10)
         .packed(2, &[2])
         .packed(3, &[3])
         .packed(8, &deltas(&IDS));
-    let mut data = Pb::default();
+    let mut data = Msg::default();
     data.msg(1, &first)
         .msg(2, &group(3, &[tagged]))
         .msg(1, &rest);

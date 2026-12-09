@@ -1349,6 +1349,7 @@ dependencies = [
  "insta",
  "memchr",
  "memmap2 0.9.12",
+ "osmflow-testkit",
  "osmpbf",
  "osmpbfreader",
  "rand",
@@ -1386,6 +1387,7 @@ dependencies = [
  "crossbeam-channel",
  "ctrlc",
  "osmflow",
+ "osmflow-testkit",
  "rayon",
  "redb",
  "tempfile",
@@ -1413,6 +1415,13 @@ dependencies = [
  "tracing",
  "twkb",
  "wkb",
+]
+
+[[package]]
+name = "osmflow-testkit"
+version = "0.0.0"
+dependencies = [
+ "osmflow",
 ]
 
 [[package]]

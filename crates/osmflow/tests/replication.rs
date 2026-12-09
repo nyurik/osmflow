@@ -17,6 +17,7 @@ use osmflow::osc::{
     Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, ServerStates, State, StateError,
     StateSource as _, locate, path_sequence, sequence_path,
 };
+use osmflow_testkit::{state_text, write_files};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -174,13 +175,6 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
-fn state_text(sequence: u64) -> String {
-    format!(
-        "#Sun Nov 08 08:00:47 UTC 2026\nsequenceNumber={sequence}\ntimestamp=2026-11-08T08\\:{:02}\\:00Z\n",
-        sequence % 60
-    )
-}
-
 fn state(sequence: u64) -> State {
     State {
         sequence,
@@ -213,14 +207,6 @@ fn stream(
     files
 }
 
-fn write_stream(dir: &Path, files: &[(String, Vec<u8>)]) {
-    for (path, data) in files {
-        let path = dir.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, data).unwrap();
-    }
-}
-
 /// Checks a diff made by [`stream`].
 fn check(diff: &Diff, sequence: u64, nodes: usize) {
     assert_eq!(diff.state, state(sequence));
@@ -240,7 +226,7 @@ fn sequences(diffs: impl Iterator<Item = Result<Diff, OscError>>) -> Vec<u64> {
 fn local_stream() {
     let dir = temp_dir("replication-local");
     // Sequence 6 exists, but the latest state is 5.
-    write_stream(&dir, &stream(5, 1..=6, 1));
+    write_files(&dir, &stream(5, 1..=6, 1));
     let repl = Replication::local(&dir);
     assert_eq!(repl.dir(), dir);
     assert_eq!(repl.state().unwrap(), state(5));
@@ -282,7 +268,7 @@ fn local_stream() {
 fn read_ahead_keeps_order() {
     // The first diff takes far longer to decode than the rest, which are decoded ahead and must wait for it.
     let dir = temp_dir("replication-order");
-    write_stream(&dir, &stream(20, 1..=20, 200_000));
+    write_files(&dir, &stream(20, 1..=20, 200_000));
     for read_ahead in [1, 2, 4, 16] {
         let mut diffs = Replication::local(&dir)
             .with_read_ahead(read_ahead)
@@ -303,7 +289,7 @@ fn read_ahead_keeps_order() {
 #[test]
 fn errors_end_the_stream() {
     let dir = temp_dir("replication-missing");
-    write_stream(&dir, &stream(5, [1, 2, 4, 5], 1));
+    write_files(&dir, &stream(5, [1, 2, 4, 5], 1));
     let mut diffs = Replication::local(&dir).diffs(1..).unwrap();
     assert_eq!(diffs.next().unwrap().unwrap().state.sequence, 1);
     assert_eq!(diffs.next().unwrap().unwrap().state.sequence, 2);
