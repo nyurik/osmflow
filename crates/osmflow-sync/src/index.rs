@@ -7,15 +7,13 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 pub(crate) use osmflow_state::Pair;
-use osmflow_state::PairIndex;
-use redb::{Database, Durability, ReadableDatabase as _, ReadableTable as _, TableDefinition};
+use osmflow_state::{FillError, PairIndex};
+use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition};
 
 use crate::SyncError;
 
 const WAYS: PairIndex = PairIndex::new("ways");
 const META: TableDefinition<&str, i64> = TableDefinition::new("meta");
-/// Pairs written in one commit while creating an index, at least.
-const CHUNK: usize = 1 << 22;
 
 /// The reverse index file.
 pub(crate) struct ReverseIndex {
@@ -31,27 +29,22 @@ impl ReverseIndex {
         path: &Path,
         id: i64,
         rev: i64,
-        pairs: impl Iterator<Item = Result<Pair, SyncError>>,
+        pairs: impl Iterator<Item = io::Result<Pair>>,
     ) -> Result<(Self, u64), SyncError> {
         remove(path)?;
         let at = |e: redb::Error| SyncError::index(path, e);
         let db = Database::create(path).map_err(|e| at(e.into()))?;
-        let mut chunk: Vec<Pair> = Vec::with_capacity(CHUNK);
-        let mut count = 0;
-        for pair in pairs {
-            let pair = pair?;
-            if chunk.len() >= CHUNK
-                && chunk
-                    .last()
-                    .is_some_and(|l| l.0 / PairIndex::BLOCK != pair.0 / PairIndex::BLOCK)
-            {
-                write_blocks(&db, &chunk, None).map_err(at)?;
-                chunk.clear();
-            }
-            chunk.push(pair);
-            count += 1;
-        }
-        write_blocks(&db, &chunk, Some((id, rev))).map_err(at)?;
+        let count = WAYS
+            .fill(&db, pairs, |txn| {
+                let mut meta = txn.open_table(META)?;
+                meta.insert("id", id)?;
+                meta.insert("rev", rev)?;
+                Ok(())
+            })
+            .map_err(|e| match e {
+                FillError::Pairs(e) => SyncError::Io(e),
+                FillError::Index(e) => at(e),
+            })?;
         let index = Self {
             db,
             path: path.to_path_buf(),
@@ -102,26 +95,6 @@ impl ReverseIndex {
         })()
         .map_err(|e| SyncError::index(&self.path, e))
     }
-}
-
-/// Writes the blocks of `pairs`, which are whole blocks; with the stamp, durably.
-fn write_blocks(
-    db: &Database,
-    pairs: &[Pair],
-    stamp: Option<(i64, i64)>,
-) -> Result<(), redb::Error> {
-    let mut txn = db.begin_write()?;
-    if stamp.is_none() {
-        txn.set_durability(Durability::None)?;
-    }
-    WAYS.write(&txn, pairs)?;
-    if let Some((id, rev)) = stamp {
-        let mut meta = txn.open_table(META)?;
-        meta.insert("id", id)?;
-        meta.insert("rev", rev)?;
-    }
-    txn.commit()?;
-    Ok(())
 }
 
 /// Removes the index file at `path`, if there is one.

@@ -11,6 +11,7 @@ use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use osmflow::{Location, PbfReader};
+use osmflow_state::remove_node_file;
 use osmflow_state::sort::{Sorted, Sorter};
 use osmflow_state::{read_diffs, set_locations, way_pairs};
 use postgres::Client;
@@ -20,7 +21,7 @@ use wkb::reader::read_wkb;
 
 use crate::copy::{locations, osm_twkb};
 use crate::db::{self, DbState, NodeIds, Table};
-use crate::files::{ID_KEY, remove_node_file};
+use crate::files::ID_KEY;
 use crate::index::ReverseIndex;
 use crate::{Mirror, SyncError, TableLayout};
 
@@ -133,7 +134,7 @@ pub(crate) fn rebuild(m: &Mirror, from: &Rebuild<'_>) -> Result<RebuildStats, Sy
     );
 
     let t = Instant::now();
-    let pairs = db_pairs(&mut client, &m.dir, state.tables)?.map(|p| p.map_err(SyncError::from));
+    let pairs = db_pairs(&mut client, &m.dir, state.tables)?;
     made.pairs = ReverseIndex::create(&m.index_path(), state.id, state.rev, pairs)?.1;
     info!(
         pairs = made.pairs,

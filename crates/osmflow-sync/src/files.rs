@@ -3,7 +3,6 @@
 //! behind it catches up when it is opened: the node file from the cached diffs, the index from the database's rows.
 
 use std::path::Path;
-use std::{fs, io};
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
@@ -22,19 +21,6 @@ pub(crate) const ID_KEY: &str = "osmflow-sync.id";
 pub(crate) fn node_file_id(store: &impl NodeRead) -> Option<i64> {
     let bytes = store.metadata().get(ID_KEY)?;
     Some(i64::from_le_bytes(bytes.try_into().ok()?))
-}
-
-/// Removes a node file, with the files kept beside it.
-pub(crate) fn remove_node_file(path: &Path) -> Result<(), SyncError> {
-    for ext in ["", ".dir", ".undo"] {
-        let mut p = path.as_os_str().to_owned();
-        p.push(ext);
-        match fs::remove_file(p) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Checks that a file with identity `id` and revision `rev` belongs to the database and is not ahead of it.

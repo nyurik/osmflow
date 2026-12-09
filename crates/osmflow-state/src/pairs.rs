@@ -3,7 +3,9 @@
 //!
 //! A block's value lists its (key, ID) pairs in order, delta-coded as varints.
 
-use redb::WriteTransaction;
+use std::io;
+
+use redb::{Database, Durability, WriteTransaction};
 
 use crate::blocks::{BLOCK, Blocks, Codec, Snapshot, in_block};
 use crate::varint::{read_varint, varint};
@@ -53,6 +55,20 @@ impl Codec for Pairs {
     }
 }
 
+/// Pairs written in one commit while filling an index, at least.
+const CHUNK: usize = 1 << 22;
+
+/// An error of [`PairIndex::fill`].
+#[derive(Debug, thiserror::Error)]
+pub enum FillError {
+    /// The pairs could not be read, as when the sort that makes them failed.
+    #[error("reading the pairs: {0}")]
+    Pairs(#[from] io::Error),
+    /// Writing the index failed.
+    #[error(transparent)]
+    Index(#[from] redb::Error),
+}
+
 /// A pair index: a `redb` table of the (key, ID) pairs, in blocks of 256 keys. The state has one for the ways through
 /// each node and one for the relations with each member; the reverse index of `osmflow-sync` is another, in a file of
 /// its own. The index does not decide what its keys and IDs are, or keep the table's other entries: callers do, in
@@ -60,8 +76,7 @@ impl Codec for Pairs {
 pub struct PairIndex(Blocks<Pairs>);
 
 impl PairIndex {
-    /// The keys of a block: the table has one entry for each 256 consecutive keys that have pairs. [`write`](Self::write)
-    /// takes whole blocks.
+    /// The keys of a block: the table has one entry for each 256 consecutive keys that have pairs.
     pub const BLOCK: u64 = BLOCK;
 
     /// The index in the table named `name`.
@@ -102,6 +117,48 @@ impl PairIndex {
             pairs.sort_unstable();
             pairs.dedup();
         })
+    }
+
+    /// Fills the index of a new database from `pairs`, sorted and without duplicates; returns their number. They are
+    /// written in chunks, each committed without waiting for the disk, and `last` runs in the last commit, which is
+    /// durable: what it writes, such as an identity, tells that the index is whole.
+    ///
+    /// # Errors
+    /// If reading a pair or writing the index fails.
+    pub fn fill(
+        &self,
+        db: &Database,
+        pairs: impl Iterator<Item = io::Result<Pair>>,
+        last: impl FnOnce(&WriteTransaction) -> Result<(), redb::Error>,
+    ) -> Result<u64, FillError> {
+        let mut chunk: Vec<Pair> = Vec::with_capacity(CHUNK);
+        let mut count = 0;
+        for pair in pairs {
+            let pair = pair?;
+            if chunk.len() >= CHUNK && chunk.last().is_some_and(|l| l.0 / BLOCK != pair.0 / BLOCK) {
+                self.commit(db, &chunk, |_| Ok(()), Durability::None)?;
+                chunk.clear();
+            }
+            chunk.push(pair);
+            count += 1;
+        }
+        self.commit(db, &chunk, last, Durability::Immediate)?;
+        Ok(count)
+    }
+
+    fn commit(
+        &self,
+        db: &Database,
+        pairs: &[Pair],
+        extra: impl FnOnce(&WriteTransaction) -> Result<(), redb::Error>,
+        durability: Durability,
+    ) -> Result<(), redb::Error> {
+        let mut txn = db.begin_write()?;
+        txn.set_durability(durability)?;
+        self.write(&txn, pairs)?;
+        extra(&txn)?;
+        txn.commit()?;
+        Ok(())
     }
 
     /// Adds `pairs`, which are sorted, without duplicates, and fill whole blocks that the table does not have yet: the

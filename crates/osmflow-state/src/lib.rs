@@ -2,6 +2,7 @@
 
 mod blocks;
 mod error;
+mod files;
 mod follow;
 mod pairs;
 mod position;
@@ -12,8 +13,9 @@ pub mod varint;
 
 pub use crate::blocks::Snapshot;
 pub use crate::error::StateError;
+pub use crate::files::{random_id, remove_node_file};
 pub use crate::follow::{FollowOpts, follow_with};
-pub use crate::pairs::{Pair, PairIndex};
+pub use crate::pairs::{FillError, Pair, PairIndex};
 pub use crate::position::{ReplicationStart, replication_start};
 #[cfg(feature = "signals")]
 pub use crate::stop::{Signal, SignalError, SignalGuard};

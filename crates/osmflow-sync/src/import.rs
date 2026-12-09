@@ -1,9 +1,8 @@
 //! The import: a PBF file into the `osm` schema, the node file and the reverse index.
 
-use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 use std::{fs, io, thread};
 
 use osmflow::nodes::PagedStore;
@@ -11,13 +10,13 @@ use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use osmflow::{Location, PbfError, PbfReader, Select, Timestamp};
 use osmflow_state::sort::Sorter;
-use osmflow_state::{ReplicationStart, replication_start};
+use osmflow_state::{ReplicationStart, random_id, remove_node_file, replication_start};
 use postgres::Client;
 use tracing::{debug, info};
 
 use crate::copy::Rows;
 use crate::db::{self, DbState, SCHEMA_VERSION, Table, Writers};
-use crate::files::{ID_KEY, remove_node_file};
+use crate::files::ID_KEY;
 use crate::index::{self, ReverseIndex};
 use crate::{Mirror, SyncError, TableLayout};
 
@@ -132,12 +131,7 @@ pub(crate) fn import(
         let tables = s.spawn(|| finish_tables(&m.url, opts.tables));
         let t = Instant::now();
         let index = pairs.finish().map_err(SyncError::from).and_then(|sorted| {
-            ReverseIndex::create(
-                &m.index_path(),
-                id,
-                IMPORT_REV.into(),
-                sorted.map(|p| p.map_err(SyncError::from)),
-            )
+            ReverseIndex::create(&m.index_path(), id, IMPORT_REV.into(), sorted)
         });
         debug!(secs = t.elapsed().as_secs_f32(), "built the reverse index");
         (
@@ -330,13 +324,4 @@ fn finish_tables(url: &str, layout: TableLayout) -> Result<(), SyncError> {
                 .unwrap_or_else(|_| Err(SyncError::state("finishing a table panicked")))
         })
     })
-}
-
-/// A random positive identity for a new database. `RandomState` is keyed from the system's random source, once per
-/// thread and then stepped; the time is hashed too, to tell apart imports that start alike.
-fn random_id() -> i64 {
-    let mut h = RandomState::new().build_hasher();
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    h.write_u128(now.map_or(0, |d| d.as_nanos()));
-    (h.finish() >> 1).cast_signed()
 }
