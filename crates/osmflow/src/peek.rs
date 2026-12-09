@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::packed::varint;
+use crate::varint;
 
 /// The object type of a group, from its first field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +45,13 @@ pub(crate) fn peek(start: &[u8], raw_size: usize) -> Peek {
         }
     };
     let mut p = 0;
-    let Some(key) = varint(start, &mut p) else {
+    let Some(key) = varint::read(start, &mut p) else {
         return need(SLACK);
     };
     if key != (1 << 3 | 2) {
         return Peek::Unknown;
     }
-    let Some(len) = varint(start, &mut p).and_then(|l| usize::try_from(l).ok()) else {
+    let Some(len) = varint::read(start, &mut p).and_then(|l| usize::try_from(l).ok()) else {
         return need(p + SLACK);
     };
     let Some(table_end) = p.checked_add(len).filter(|&e| e <= raw_size) else {
@@ -64,14 +64,14 @@ pub(crate) fn peek(start: &[u8], raw_size: usize) -> Peek {
         return Peek::Unknown;
     };
     let mut p = table_end;
-    if varint(start, &mut p) != Some(2 << 3 | 2) {
+    if varint::read(start, &mut p) != Some(2 << 3 | 2) {
         return Peek::Unknown;
     }
-    let Some(group_len) = varint(start, &mut p).and_then(|l| usize::try_from(l).ok()) else {
+    let Some(group_len) = varint::read(start, &mut p).and_then(|l| usize::try_from(l).ok()) else {
         return Peek::Unknown;
     };
     let group_end = p.checked_add(group_len);
-    let kind = match varint(start, &mut p)
+    let kind = match varint::read(start, &mut p)
         .filter(|_| group_len > 0)
         .map(|k| k >> 3)
     {
@@ -93,12 +93,12 @@ pub(crate) fn strings_follow(block: &[u8]) -> bool {
     let mut p = 0;
     let mut tables = 0;
     while p < block.len() {
-        let Some(key) = varint(block, &mut p) else {
+        let Some(key) = varint::read(block, &mut p) else {
             return true;
         };
         let next = match key & 7 {
-            0 => varint(block, &mut p).map(|_| p),
-            2 => varint(block, &mut p)
+            0 => varint::read(block, &mut p).map(|_| p),
+            2 => varint::read(block, &mut p)
                 .and_then(|l| usize::try_from(l).ok())
                 .and_then(|l| p.checked_add(l))
                 .filter(|&e| e <= block.len()),
@@ -123,11 +123,11 @@ fn strings(block: &[u8], start: usize, end: usize) -> Option<Vec<Range<usize>>> 
     let mut out = Vec::new();
     let mut p = start;
     while p < end {
-        let key = varint(block, &mut p)?;
+        let key = varint::read(block, &mut p)?;
         if key & 7 != 2 {
             return None;
         }
-        let len = usize::try_from(varint(block, &mut p)?).ok()?;
+        let len = usize::try_from(varint::read(block, &mut p)?).ok()?;
         let e = p.checked_add(len).filter(|&e| e <= end)?;
         if key >> 3 == 1 {
             out.push(p..e);

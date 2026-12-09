@@ -4,33 +4,16 @@
 use std::result;
 
 use crate::error::PbfFormatError;
+use crate::varint;
 
 type Result<T> = result::Result<T, PbfFormatError>;
-
-/// Reads one varint at `pos`. A varint is at most 10 bytes, and the tenth may only hold the top bit of a `u64`.
-#[inline]
-pub(crate) fn varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *buf.get(*pos)?;
-        *pos += 1;
-        if shift == 63 && byte > 1 {
-            return None;
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            return Some(value);
-        }
-    }
-    None
-}
 
 /// Calls `f` for every varint of a packed array, in order; a malformed varint is a [`PbfFormatError::Packed`] error.
 #[inline]
 fn for_each(packed: &[u8], what: &'static str, mut f: impl FnMut(u64) -> Result<()>) -> Result<()> {
     let mut pos = 0;
     while pos < packed.len() {
-        f(varint(packed, &mut pos).ok_or(PbfFormatError::Packed(what))?)?;
+        f(varint::read(packed, &mut pos).ok_or(PbfFormatError::Packed(what))?)?;
     }
     Ok(())
 }
@@ -54,18 +37,21 @@ pub(crate) fn fields<'a>(
     let err = || PbfFormatError::Message(what);
     let mut pos = 0;
     while pos < msg.len() {
-        let key = varint(msg, &mut pos).ok_or_else(err)?;
+        let key = varint::read(msg, &mut pos).ok_or_else(err)?;
         let field = u32::try_from(key >> 3)
             .ok()
             .filter(|&n| n != 0)
             .ok_or_else(err)?;
         let skip = match key & 7 {
             0 => {
-                f(field, Value::Varint(varint(msg, &mut pos).ok_or_else(err)?))?;
+                f(
+                    field,
+                    Value::Varint(varint::read(msg, &mut pos).ok_or_else(err)?),
+                )?;
                 continue;
             }
             2 => {
-                let len = varint(msg, &mut pos)
+                let len = varint::read(msg, &mut pos)
                     .and_then(|l| usize::try_from(l).ok())
                     .ok_or_else(err)?;
                 let bytes = msg
@@ -121,21 +107,6 @@ pub(crate) fn count(packed: &[u8]) -> Option<usize> {
     (continued == 0).then_some(count)
 }
 
-/// Appends `v` as a varint.
-pub(crate) fn push_varint(out: &mut Vec<u8>, mut v: u64) {
-    let low = |v: u64| u8::try_from(v & 0x7f).unwrap_or_default();
-    while v >= 0x80 {
-        out.push(low(v) | 0x80);
-        v >>= 7;
-    }
-    out.push(low(v));
-}
-
-#[inline]
-pub(crate) fn zigzag(v: u64) -> i64 {
-    (v >> 1).cast_signed() ^ -(v & 1).cast_signed()
-}
-
 #[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
@@ -147,7 +118,7 @@ mod tests {
     fn encode(values: &[u64]) -> Vec<u8> {
         let mut out = Vec::new();
         for &v in values {
-            push_varint(&mut out, v);
+            varint::write(&mut out, v);
         }
         out
     }
@@ -234,7 +205,7 @@ mod tests {
     fn count_checks_every_varint() {
         let mut packed = Vec::new();
         for v in [0, 1, 127, 128, u64::MAX] {
-            push_varint(&mut packed, v);
+            varint::write(&mut packed, v);
         }
         assert_eq!(packed, encode(&[0, 1, 127, 128, u64::MAX]));
         assert_eq!(count(&packed), Some(5));

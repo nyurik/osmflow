@@ -18,8 +18,8 @@ use crate::error::{BlobPosition, PbfError, PbfFormatError, Result};
 use crate::filter::Filters;
 use crate::generated::raw::osmflow_raw::__buffa::view::oneof::blob::Data;
 use crate::generated::raw::osmflow_raw::{BlobHeaderView, BlobView};
-use crate::packed::varint;
 use crate::peek::{Kind, Peek, peek, strings_follow};
+use crate::varint;
 
 type FResult<T> = result::Result<T, PbfFormatError>;
 
@@ -550,15 +550,15 @@ fn layout(blob: &[u8]) -> Option<Layout> {
     let mut p = 0;
     let mut raw_size = None;
     loop {
-        let key = varint(blob, &mut p)?;
+        let key = varint::read(blob, &mut p)?;
         match key {
             0x10 => {
-                raw_size = usize::try_from(varint(blob, &mut p)?)
+                raw_size = usize::try_from(varint::read(blob, &mut p)?)
                     .ok()
                     .filter(|&s| s <= MAX_BLOB);
             }
             0x0a | 0x1a => {
-                let len = usize::try_from(varint(blob, &mut p)?).ok()?;
+                let len = usize::try_from(varint::read(blob, &mut p)?).ok()?;
                 let zlib = key == 0x1a;
                 let raw_size = if zlib {
                     raw_size?

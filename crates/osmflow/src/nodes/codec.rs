@@ -11,6 +11,7 @@
 use bytemuck::zeroed_slice_box;
 
 use crate::Location;
+use crate::varint::{self, unzigzag, zigzag};
 
 pub(crate) const BLOCK_SHIFT: u32 = 6;
 pub(crate) const BLOCK_LEN: usize = 1 << BLOCK_SHIFT;
@@ -148,45 +149,15 @@ pub(crate) fn set_page_crc(page: &mut [u8]) {
     page[CRC_AT..CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
 }
 
-pub(crate) fn zigzag(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)).cast_unsigned()
-}
-
-#[inline]
-pub(crate) fn unzigzag(v: u64) -> i64 {
-    (v >> 1).cast_signed() ^ -((v & 1).cast_signed())
-}
-
 pub(crate) fn bit_width(v: u64) -> u32 {
     64 - v.leading_zeros()
 }
 
-pub(crate) fn varint_len(v: u64) -> usize {
-    bit_width(v).max(1).div_ceil(7) as usize
-}
-
-#[expect(clippy::cast_possible_truncation)]
-pub(crate) fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
+/// The number at `b[*pos..]`. Pages are CRC-checked before they are decoded, so a number cannot be cut off or too
+/// long; the 0 for one that is would only be reached by a bug, and the page would then fail its checks.
 #[inline]
 pub(crate) fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
-    let mut v = 0_u64;
-    let mut shift = 0;
-    loop {
-        let byte = b[*pos];
-        *pos += 1;
-        v |= u64::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            return v;
-        }
-        shift += 7;
-    }
+    varint::read(b, pos).unwrap_or_default()
 }
 
 /// Reads `width` bits (at most 57) starting at bit `bit` of `b`.
@@ -275,15 +246,15 @@ pub(crate) fn pack_block(
 ) {
     out.extend_from_slice(&detached[..steps]);
     let (dlat, dlon) = step(base, first);
-    write_varint(out, dlat);
-    write_varint(out, dlon);
+    varint::write(out, dlat);
+    varint::write(out, dlon);
     out.extend_from_slice(&detached[steps..]);
 }
 
 /// The size of a block from [`encode_detached`] in a page whose base location is `base`.
 pub(crate) fn packed_len(detached_len: usize, first: Location, base: Location) -> usize {
     let (dlat, dlon) = step(base, first);
-    detached_len + varint_len(dlat) + varint_len(dlon)
+    detached_len + varint::len(dlat) + varint::len(dlon)
 }
 
 /// Encodes the kind and mask, the first location's step if given, and the other steps. Returns
@@ -301,7 +272,7 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
     });
     let varint: usize = steps
         .iter()
-        .map(|&(dlat, dlon)| varint_len(dlat) + varint_len(dlon))
+        .map(|&(dlat, dlon)| varint::len(dlat) + varint::len(dlon))
         .sum();
     let packed = 2 + ((wlat + wlon) as usize * n).div_ceil(8);
     let codec = if 8 * n <= varint.min(packed) {
@@ -324,8 +295,8 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
     }
     let head = out.len() - start;
     if let Some((dlat, dlon)) = first {
-        write_varint(out, dlat);
-        write_varint(out, dlon);
+        varint::write(out, dlat);
+        varint::write(out, dlon);
     }
     match codec {
         CODEC_RAW => {
@@ -336,8 +307,8 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
         }
         CODEC_VARINT => {
             for &(dlat, dlon) in &*steps {
-                write_varint(out, dlat);
-                write_varint(out, dlon);
+                varint::write(out, dlat);
+                varint::write(out, dlon);
             }
         }
         _ => {
