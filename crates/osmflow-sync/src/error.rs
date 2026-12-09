@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use osmflow::PbfError;
 use osmflow::nodes::NodeStoreError;
 use osmflow::osc::OscError;
+use osmflow_state::StateError;
 
 /// An error of an import, an update or a rebuild.
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +18,9 @@ pub enum SyncError {
     /// Reading a replication diff or state failed.
     #[error(transparent)]
     Osc(#[from] OscError),
+    /// Reading the replication stream, or checking that it fits the database, failed.
+    #[error(transparent)]
+    Replication(#[from] StateError),
     /// The node file failed.
     #[error(transparent)]
     Nodes(#[from] NodeStoreError),

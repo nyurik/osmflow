@@ -8,11 +8,8 @@ mod follow;
 mod import;
 mod index;
 mod rebuild;
-mod sort;
-mod stop;
 mod tls;
 mod update;
-mod varint;
 
 use std::path::{Path, PathBuf};
 use std::{fmt, thread};
@@ -24,14 +21,13 @@ use postgres::Client;
 
 pub use crate::db::{DbState, NodeIds, TableLayout};
 pub use crate::error::SyncError;
-pub use crate::follow::{FollowError, FollowOpts};
+pub use crate::follow::FollowError;
 pub use crate::import::{ImportOpts, ImportStats};
 pub use crate::rebuild::{Rebuild, RebuildStats};
-#[cfg(feature = "signals")]
-pub use crate::stop::{Signal, SignalError, SignalGuard};
-pub use crate::stop::{Stop, StopReason};
 pub use crate::tls::TlsError;
-pub use crate::update::{UpdateOpts, UpdateStats};
+pub use osmflow_state::{FollowOpts, Stop, StopReason, UpdateOpts, UpdateStats};
+#[cfg(feature = "signals")]
+pub use osmflow_state::{Signal, SignalError, SignalGuard};
 
 /// A database kept current from replication, and the directory of its node file and reverse index.
 #[derive(Clone)]

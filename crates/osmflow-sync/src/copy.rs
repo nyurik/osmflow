@@ -4,10 +4,10 @@
 //! `int8[]`, by the database's [`TableLayout`].
 
 use osmflow::{Info, Location, Member, MemberType, Timestamp, osc};
+use osmflow_state::varint::pack_ids;
 use twkb::{write_scaled_line_string, write_scaled_point};
 
 use crate::TableLayout;
-use crate::varint::pack_ids;
 
 /// The start of a binary `COPY` stream: its signature, no flags, and no header extension.
 pub(crate) const HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";

@@ -6,13 +6,15 @@ use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use osmflow::Timestamp;
+use osmflow::osc::Replication;
+use osmflow_state::check_stream;
+use osmflow_state::varint::unpack_ids;
 use postgres::types::{FromSql, Type};
 use postgres::{CopyInWriter, GenericClient};
 
 use crate::SyncError;
 use crate::copy::{HEADER, Rows, TRAILER};
 pub(crate) use crate::tls::connect;
-use crate::varint::unpack_ids;
 
 /// The format of the `osm` schema this crate reads and writes.
 pub(crate) const SCHEMA_VERSION: i32 = 3;
@@ -201,6 +203,17 @@ impl DbState {
                 })?
             },
         })
+    }
+
+    /// Checks that `replication` is the database's stream, as [`osmflow_state::check_stream`] does.
+    pub(crate) fn check_stream(&self, replication: &Replication) -> Result<(), SyncError> {
+        Ok(check_stream(
+            "the database's",
+            self.url.as_deref(),
+            self.sequence.cast_unsigned(),
+            self.timestamp,
+            replication,
+        )?)
     }
 }
 

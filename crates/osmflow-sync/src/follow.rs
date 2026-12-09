@@ -1,37 +1,12 @@
 //! Keeping a database current: updates in a loop that waits for newer diffs and stops when asked.
 
 use std::error::Error;
-use std::time::Duration;
 
-use osmflow::osc::Replication;
+use osmflow::osc::{OscError, Replication};
+use osmflow_state::{FollowOpts, follow_with};
 
 use crate::db::DbState;
-use crate::update::batch_end;
-use crate::{OpenMirror, Stop, StopReason, SyncError, UpdateOpts, UpdateStats};
-
-/// How [`OpenMirror::follow`] keeps up with the replication stream.
-#[derive(Debug, Clone)]
-pub struct FollowOpts {
-    /// The most diffs applied in one transaction, as [`UpdateOpts::max_diffs`]; 60 by default.
-    pub max_diffs: u64,
-    /// How long to wait for a newer diff when up to date, 60 seconds by default. Unused with `once`.
-    pub wait: Duration,
-    /// Return when up to date instead of waiting for newer diffs.
-    pub once: bool,
-    /// Asks to stop; checked before each batch and while waiting.
-    pub stop: Stop,
-}
-
-impl Default for FollowOpts {
-    fn default() -> Self {
-        Self {
-            max_diffs: 60,
-            wait: Duration::from_secs(60),
-            once: false,
-            stop: Stop::default(),
-        }
-    }
-}
+use crate::{OpenMirror, SyncError, UpdateStats};
 
 /// An error of [`OpenMirror::follow`]: the update's, or the one the caller's function returned.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +17,12 @@ pub enum FollowError<E: Error + 'static> {
     /// The function called after a batch failed. The batch itself was committed.
     #[error(transparent)]
     Batch(E),
+}
+
+impl<E: Error + 'static> From<OscError> for FollowError<E> {
+    fn from(e: OscError) -> Self {
+        Self::Sync(e.into())
+    }
 }
 
 impl OpenMirror {
@@ -62,41 +43,13 @@ impl OpenMirror {
         opts: &FollowOpts,
         mut after_batch: impl FnMut(&Self, &UpdateStats) -> Result<(), E>,
     ) -> Result<UpdateStats, FollowError<E>> {
-        let mut total = UpdateStats {
-            sequence: DbState::read(&mut self.client)?.sequence,
-            ..UpdateStats::default()
-        };
-        loop {
-            // Up to date is looked at before the stop, so a time limit that passes during the last batch ends the
-            // loop as up to date, as it does while waiting
-            let next = total.sequence.cast_unsigned() + 1;
-            let latest = replication.state().map_err(SyncError::from)?.sequence;
-            if latest < next {
-                if opts.once {
-                    return Ok(total);
-                }
-                match opts.stop.wait(opts.wait) {
-                    None => continue,
-                    Some(StopReason::TimeLimit) => return Ok(total),
-                    Some(StopReason::Requested) => {
-                        total.stopped = Some(StopReason::Requested);
-                        return Ok(total);
-                    }
-                }
+        let sequence = DbState::read(&mut self.client)?.sequence;
+        follow_with(replication, opts, sequence, |update| {
+            let batch = self.update(replication, update)?;
+            if batch.stopped.is_none() {
+                after_batch(self, &batch).map_err(FollowError::Batch)?;
             }
-            let batch = self.update(
-                replication,
-                &UpdateOpts {
-                    max_diffs: opts.max_diffs,
-                    until: Some(batch_end(next, latest, opts.max_diffs)),
-                    stop: opts.stop.clone(),
-                },
-            )?;
-            total.add(&batch);
-            if batch.stopped.is_some() {
-                return Ok(total);
-            }
-            after_batch(self, &batch).map_err(FollowError::Batch)?;
-        }
+            Ok(batch)
+        })
     }
 }

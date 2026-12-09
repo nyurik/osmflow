@@ -1380,16 +1380,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "osmflow-state"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "ctrlc",
+ "osmflow",
+ "rayon",
+ "redb",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "osmflow-sync"
 version = "0.16.2"
 dependencies = [
  "crossbeam-channel",
- "ctrlc",
  "geo-traits",
  "osmflow",
+ "osmflow-state",
  "percent-encoding",
  "postgres",
- "rayon",
  "redb",
  "rustls",
  "rustls-native-certs",

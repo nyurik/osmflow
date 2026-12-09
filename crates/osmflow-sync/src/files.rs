@@ -2,18 +2,17 @@
 //! database: it commits first, then they do, with its revision as their stamp, so a file is never ahead of it. A file
 //! behind it catches up when it is opened: the node file from the cached diffs, the index from the database's rows.
 
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::{fs, io};
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::osc::{Replication, State};
+use osmflow::osc::Replication;
+use osmflow_state::{read_diffs, set_locations, way_pairs};
 use tracing::info;
 
 use crate::db::{DbState, NodeIds, Table};
 use crate::index::Pair;
-use crate::update::Changes;
 use crate::{OpenMirror, SyncError};
 
 /// The node file's metadata entry with the database's identity.
@@ -54,45 +53,6 @@ fn check(path: &Path, id: Option<i64>, rev: i64, state: &DbState) -> Result<(), 
         )));
     }
     Ok(())
-}
-
-/// Sets the node locations of `changes` in `store`, and returns the IDs of the nodes whose location changed, moved,
-/// added or deleted, in order.
-pub(crate) fn set_locations(
-    store: &mut impl NodeStore,
-    changes: &Changes,
-) -> Result<Vec<u64>, SyncError> {
-    let mut moved = Vec::new();
-    {
-        let mut reader = store.reader();
-        for (id, loc) in changes.locations() {
-            if reader.get(id) != loc {
-                moved.push((id, loc));
-            }
-        }
-    }
-    for &(id, loc) in &moved {
-        match loc {
-            Some(loc) => store.set(id, loc)?,
-            None => store.remove(id)?,
-        }
-    }
-    Ok(moved.into_iter().map(|(id, _)| id).collect())
-}
-
-/// Reads the diffs of `sequences`, merged.
-pub(crate) fn read_diffs(
-    replication: &Replication,
-    sequences: RangeInclusive<u64>,
-) -> Result<(Changes, Option<State>), SyncError> {
-    let mut changes = Changes::default();
-    let mut last = None;
-    for diff in replication.diffs(sequences)? {
-        let diff = diff?;
-        changes.add(diff.changes);
-        last = Some(diff.state);
-    }
-    Ok((changes, last))
 }
 
 impl OpenMirror {
@@ -163,11 +123,4 @@ impl OpenMirror {
         );
         Ok(store)
     }
-}
-
-/// The (node, way) pairs of way `id`; node IDs below 0, which only editors' files have, are left out.
-pub(crate) fn way_pairs(id: i64, nodes: &[i64]) -> impl Iterator<Item = Pair> + '_ {
-    nodes
-        .iter()
-        .filter_map(move |&n| Some((u64::try_from(n).ok()?, id.cast_unsigned())))
 }

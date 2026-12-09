@@ -3,7 +3,7 @@
 
 /// Appends `v`.
 #[expect(clippy::cast_possible_truncation, reason = "the low 7 bits, by design")]
-pub(crate) fn varint(out: &mut Vec<u8>, mut v: u64) {
+pub fn varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -12,7 +12,7 @@ pub(crate) fn varint(out: &mut Vec<u8>, mut v: u64) {
 }
 
 /// Reads one number from the front of `b`, leaving the rest; 0, with nothing left, if `b` is empty or damaged.
-pub(crate) fn read_varint(b: &mut &[u8]) -> u64 {
+pub fn read_varint(b: &mut &[u8]) -> u64 {
     if let Some((v, len)) = decode(b) {
         *b = &b[len..];
         v
@@ -45,17 +45,19 @@ fn decode(src: &[u8]) -> Option<(u64, usize)> {
 }
 
 /// Maps a signed number to an unsigned one, 0, -1, 1, -2, ... to 0, 1, 2, 3, ...: `(d << 1) ^ (d >> 63)`.
-pub(crate) fn zigzag(d: i64) -> u64 {
+#[must_use]
+pub fn zigzag(d: i64) -> u64 {
     ((d << 1) ^ (d >> 63)).cast_unsigned()
 }
 
 /// The number [`zigzag`] made `v` of.
-pub(crate) fn unzigzag(v: u64) -> i64 {
+#[must_use]
+pub fn unzigzag(v: u64) -> i64 {
     (v >> 1).cast_signed() ^ -((v & 1).cast_signed())
 }
 
 /// Appends IDs as the step from the one before (from 0 for the first), zigzagged, as varints.
-pub(crate) fn pack_ids(out: &mut Vec<u8>, ids: impl Iterator<Item = i64>) {
+pub fn pack_ids(out: &mut Vec<u8>, ids: impl Iterator<Item = i64>) {
     let mut prev = 0_i64;
     for id in ids {
         varint(out, zigzag(id.wrapping_sub(prev)));
@@ -64,7 +66,8 @@ pub(crate) fn pack_ids(out: &mut Vec<u8>, ids: impl Iterator<Item = i64>) {
 }
 
 /// The IDs [`pack_ids`] wrote.
-pub(crate) fn unpack_ids(mut b: &[u8]) -> Vec<i64> {
+#[must_use]
+pub fn unpack_ids(mut b: &[u8]) -> Vec<i64> {
     let mut prev = 0_i64;
     let mut ids = Vec::new();
     while !b.is_empty() {

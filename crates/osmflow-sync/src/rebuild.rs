@@ -11,6 +11,8 @@ use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use osmflow::{Location, PbfReader};
+use osmflow_state::sort::{Sorted, Sorter};
+use osmflow_state::{read_diffs, set_locations, way_pairs};
 use postgres::Client;
 use postgres::fallible_iterator::FallibleIterator as _;
 use tracing::info;
@@ -18,10 +20,8 @@ use wkb::reader::read_wkb;
 
 use crate::copy::{locations, osm_twkb};
 use crate::db::{self, DbState, NodeIds, Table};
-use crate::files::{ID_KEY, read_diffs, remove_node_file, set_locations, way_pairs};
+use crate::files::{ID_KEY, remove_node_file};
 use crate::index::ReverseIndex;
-use crate::sort::{Sorted, Sorter};
-use crate::update::check_stream;
 use crate::{Mirror, SyncError, TableLayout};
 
 /// Where [`Mirror::rebuild`] takes node locations from. The reverse index is always made from the database's ways.
@@ -93,7 +93,7 @@ pub(crate) fn rebuild(m: &Mirror, from: &Rebuild<'_>) -> Result<RebuildStats, Sy
             replication,
             max_diffs,
         } => {
-            check_stream(&state, replication)?;
+            state.check_stream(replication)?;
             let reader = PbfReader::open(path)?;
             let from =
                 sequence.or_else(|| reader.header().replication_sequence.map(i64::cast_unsigned));

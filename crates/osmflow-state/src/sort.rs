@@ -19,7 +19,7 @@ const RUN: usize = 1 << 26;
 
 /// A record to sort, by its first number, then its second: a (node, way) pair of the reverse index, or a node and its
 /// packed location.
-pub(crate) type Record = (u64, u64);
+pub type Record = (u64, u64);
 
 /// Collects records from any thread; [`finish`](Self::finish) gives them sorted, without duplicates.
 ///
@@ -27,7 +27,7 @@ pub(crate) type Record = (u64, u64);
 /// add records may be the global pool's, as an import's are: a thread waiting there for a sort could take up their
 /// jobs, which add records, and the global pool runs its own queued jobs before a sort handed to it. At most three
 /// runs are in memory: the one being written, a full one being handed over, and the next.
-pub(crate) struct Sorter {
+pub struct Sorter {
     run_size: usize,
     run: Mutex<Vec<Record>>,
     /// Held while a full run is handed to the writer, which takes one when it has written the one before.
@@ -39,7 +39,7 @@ pub(crate) struct Sorter {
 
 impl Sorter {
     /// A sorter whose runs go into unnamed temporary files in `dir`.
-    pub(crate) fn new(dir: &Path) -> io::Result<Self> {
+    pub fn new(dir: &Path) -> io::Result<Self> {
         Self::with_run(dir, RUN)
     }
 
@@ -66,7 +66,7 @@ impl Sorter {
 
     /// Adds `records`. A full run is handed to the writer, while other threads go on adding to the next; a thread
     /// that fills that one too waits for the writer to take it.
-    pub(crate) fn extend(&self, records: impl IntoIterator<Item = Record>) -> io::Result<()> {
+    pub fn extend(&self, records: impl IntoIterator<Item = Record>) -> io::Result<()> {
         if !self.add(records) {
             return Ok(());
         }
@@ -107,7 +107,7 @@ impl Sorter {
     }
 
     /// The records added, sorted, without duplicates.
-    pub(crate) fn finish(self) -> io::Result<Sorted> {
+    pub fn finish(self) -> io::Result<Sorted> {
         drop(self.to_writer);
         let files = self
             .writer
@@ -202,7 +202,7 @@ impl Source {
 }
 
 /// The sorted records of a [`Sorter`].
-pub(crate) struct Sorted {
+pub struct Sorted {
     sources: Vec<Source>,
     heap: BinaryHeap<Reverse<(Record, usize)>>,
     last: Option<Record>,

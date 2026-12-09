@@ -14,16 +14,15 @@ rust-version.workspace = true
 
 [features]
 # `Stop::on_signals`: Ctrl+C, SIGTERM and SIGHUP asking an update to stop
-signals = ["dep:ctrlc"]
+signals = ["osmflow-state/signals"]
 
 [dependencies]
 crossbeam-channel.workspace = true
-ctrlc = { workspace = true, optional = true }
 geo-traits.workspace = true
 osmflow = { workspace = true, features = ["nodes", "osc", "pbf"] }
+osmflow-state.workspace = true
 percent-encoding.workspace = true
 postgres.workspace = true
-rayon.workspace = true
 redb.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

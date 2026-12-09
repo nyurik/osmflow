@@ -1,108 +1,22 @@
 //! Updates: replication diffs applied to the database and its files, a batch of diffs per transaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::osc::{self, Action, Change, Object, Replication, StateSource as _};
+use osmflow::osc::Replication;
 use osmflow::{Location, Timestamp};
+use osmflow_state::{
+    Changes, Edit, UpdateOpts, UpdateStats, batch_end, read_diffs, set_locations, way_pairs,
+};
 use postgres::{Client, Transaction};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::copy::Rows;
 use crate::db::{self, DbState, NodeIds, Table};
-use crate::files::{read_diffs, set_locations, way_pairs};
 use crate::index::{Pair, ReverseIndex};
-use crate::{OpenMirror, Stop, StopReason, SyncError, TableLayout};
-
-/// How to update.
-#[derive(Debug, Clone)]
-pub struct UpdateOpts {
-    /// The most diffs applied in one transaction, 60 by default. Merged, they cost far less than one at a time, as an
-    /// object changed in several is written once.
-    pub max_diffs: u64,
-    /// The last sequence to apply, instead of the stream's latest.
-    pub until: Option<u64>,
-    /// Asks to stop: checked before each batch, so the batch in progress is finished and the update returns with
-    /// [`UpdateStats::stopped`] set. Never asks by default.
-    pub stop: Stop,
-}
-
-impl Default for UpdateOpts {
-    fn default() -> Self {
-        Self {
-            max_diffs: 60,
-            until: None,
-            stop: Stop::default(),
-        }
-    }
-}
-
-/// What an update applied.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UpdateStats {
-    /// Transactions, each a new revision.
-    pub batches: u64,
-    /// Diffs read.
-    pub diffs: u64,
-    /// Rows of `osm.nodes`, `osm.ways` and `osm.relations` written or deleted.
-    pub rows: u64,
-    /// Ways whose geometry changed only because their nodes did.
-    pub moved_ways: u64,
-    /// The sequence the database is now at.
-    pub sequence: i64,
-    /// Why the update ended before the last sequence it was to apply, if a stop was asked for; none if it got there.
-    /// [`OpenMirror::follow`] sets it the same way, except when the time limit passes with the database up to date.
-    pub stopped: Option<StopReason>,
-}
-
-impl UpdateStats {
-    /// Adds the batches of `later`, an update that followed this one, and takes its sequence and stop.
-    pub(crate) fn add(&mut self, later: &Self) {
-        self.batches += later.batches;
-        self.diffs += later.diffs;
-        self.rows += later.rows;
-        self.moved_ways += later.moved_ways;
-        self.sequence = later.sequence;
-        self.stopped = later.stopped;
-    }
-}
-
-/// The changes of one or more diffs: of each object, its last version, or that it was deleted.
-#[derive(Debug, Default)]
-pub(crate) struct Changes {
-    nodes: BTreeMap<i64, (bool, osc::Node)>,
-    ways: BTreeMap<i64, (bool, osc::Way)>,
-    relations: BTreeMap<i64, (bool, osc::Relation)>,
-}
-
-impl Changes {
-    pub(crate) fn add(&mut self, changes: Vec<Change>) {
-        for c in changes {
-            let deleted = c.action == Action::Delete;
-            match c.object {
-                Object::Node(n) => self.nodes.insert(n.id, (deleted, n)).map(drop),
-                Object::Way(w) => self.ways.insert(w.id, (deleted, w)).map(drop),
-                Object::Relation(r) => self.relations.insert(r.id, (deleted, r)).map(drop),
-            };
-        }
-    }
-
-    /// Each changed node's new location, or none if it was deleted, in ID order.
-    pub(crate) fn locations(&self) -> impl Iterator<Item = (u64, Option<Location>)> + '_ {
-        self.nodes.iter().filter_map(|(&id, (deleted, n))| {
-            Some((
-                u64::try_from(id).ok()?,
-                if *deleted { None } else { n.location },
-            ))
-        })
-    }
-
-    fn len(&self) -> usize {
-        self.nodes.len() + self.ways.len() + self.relations.len()
-    }
-}
+use crate::{OpenMirror, SyncError, TableLayout};
 
 impl OpenMirror {
     /// Applies the diffs of `replication` after the database's sequence, up to the stream's latest or
@@ -115,7 +29,7 @@ impl OpenMirror {
         opts: &UpdateOpts,
     ) -> Result<UpdateStats, SyncError> {
         let mut state = DbState::read(&mut self.client)?;
-        check_stream(&state, replication)?;
+        state.check_stream(replication)?;
         self.sync_index(&state)?;
         // Out of the mirror until every batch succeeds: a failed batch can leave locations in the node file that its
         // database did not commit, so the file is opened again on the next update
@@ -194,46 +108,6 @@ fn apply_diffs(
     Ok(total)
 }
 
-/// The last sequence of the batch that starts at `next`: at most `max_diffs` of them, one at least, up to `latest`.
-pub(crate) fn batch_end(next: u64, latest: u64, max_diffs: u64) -> u64 {
-    latest.min(next + max_diffs.max(1) - 1)
-}
-
-/// Checks that `replication` is the database's stream: its diff at the database's sequence has the database's time.
-/// A stream without that diff's state, such as a directory of only the diffs after it, cannot be checked: a warning,
-/// unless the stream ends before it.
-pub(crate) fn check_stream(state: &DbState, replication: &Replication) -> Result<(), SyncError> {
-    let Some(time) = state.timestamp else {
-        return Ok(());
-    };
-    let sequence = state.sequence.cast_unsigned();
-    let Some(theirs) = replication.get(sequence)? else {
-        let latest = replication.state()?.sequence;
-        if latest < sequence {
-            return Err(SyncError::state(format!(
-                "the replication stream ends at diff {latest}, before the database's {sequence}: it is not the \
-                 database's stream, {}",
-                state.url.as_deref().unwrap_or("which it does not name")
-            )));
-        }
-        warn!(
-            "the replication stream has no state of diff {sequence}, the database's, so it cannot be checked to be \
-             the database's stream"
-        );
-        return Ok(());
-    };
-    if theirs.timestamp == time {
-        Ok(())
-    } else {
-        Err(SyncError::state(format!(
-            "the replication stream's diff {sequence} is at {}, but the database's is at {time}: the stream is \
-             not the database's, {}",
-            theirs.timestamp,
-            state.url.as_deref().unwrap_or("which it does not name")
-        )))
-    }
-}
-
 /// One transaction's place in the stream.
 struct Batch {
     rev: i32,
@@ -277,7 +151,7 @@ fn apply(
     let through = index.ways_of(moved.iter().copied())?;
     // The node lists of the changed ways, and of the ways the index says pass through a moved node
     let mut ids: Vec<i64> = changes
-        .ways
+        .ways()
         .keys()
         .copied()
         .chain(through.iter().map(|p| p.1.cast_signed()))
@@ -334,7 +208,7 @@ fn plan(
     plan.nodes.rows = Rows::new(layout);
     plan.ways.rows = Rows::new(layout);
     plan.geoms = Rows::new(layout);
-    for (&id, (deleted, w)) in &changes.ways {
+    for (&id, Edit { deleted, object: w }) in changes.ways() {
         if let Some(nodes) = old.get(&id) {
             plan.remove.extend(way_pairs(id, nodes));
         }
@@ -347,7 +221,7 @@ fn plan(
     for &(node, way) in through {
         let id = way.cast_signed();
         match old.get(&id) {
-            _ if changes.ways.contains_key(&id) => {}
+            _ if changes.ways().contains_key(&id) => {}
             Some(nodes) if nodes.contains(&node.cast_signed()) => {
                 moved_ways.insert(id);
             }
@@ -361,7 +235,7 @@ fn plan(
 
     let mut reader = store.reader();
     let mut locs = Vec::new();
-    for (&id, (deleted, n)) in &changes.nodes {
+    for (&id, Edit { deleted, object: n }) in changes.nodes() {
         if *deleted || n.tags.is_empty() {
             plan.nodes.deleted.push(id);
         } else {
@@ -371,7 +245,7 @@ fn plan(
                 .node(id, (&n.meta).into(), rev, n.tags.iter(), n.location);
         }
     }
-    for (&id, (deleted, w)) in &changes.ways {
+    for (&id, Edit { deleted, object: w }) in changes.ways() {
         if *deleted {
             plan.ways.deleted.push(id);
         } else {
@@ -392,7 +266,7 @@ fn plan(
             .line(complete.then_some(&locs[..]));
     }
     plan.moved_ways = moved_ways.into_iter().collect();
-    for (&id, (deleted, r)) in &changes.relations {
+    for (&id, Edit { deleted, object: r }) in changes.relations() {
         if *deleted {
             plan.relations.deleted.push(id);
         } else {
@@ -468,9 +342,9 @@ fn write(
             &batch.first,
             &batch.last,
             &timestamp,
-            &count(changes.nodes.len()),
-            &count(changes.ways.len()),
-            &count(changes.relations.len()),
+            &count(changes.nodes().len()),
+            &count(changes.ways().len()),
+            &count(changes.relations().len()),
         ],
     )?;
     tx.execute(
