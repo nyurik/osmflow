@@ -1,0 +1,277 @@
+//! Filling a new state from a PBF file.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+use std::{fs, io, mem};
+
+use osmflow::nodes::PagedStore;
+use osmflow::nodes::prelude::*;
+use osmflow::osc::Replication;
+use osmflow::{Block, PbfReader, Select};
+use redb::{Database, Durability, WriteTransaction};
+use tracing::info;
+
+use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
+use crate::meta::{self, Meta, Position};
+use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
+use crate::records::{
+    Record, member_key, meta_of, node_payload, relation_is_area, relation_payload, way_payload,
+};
+use crate::sort::Sorter;
+use crate::{
+    ReplicationStart, StateError, StateOpts, random_id, remove_node_file, replication_start,
+    way_pairs,
+};
+
+/// The revision of the imported data.
+const IMPORT_REVISION: u64 = 1;
+/// Bytes of records written in one commit while importing, at least.
+const COMMIT_BYTES: usize = 256 << 20;
+
+/// How to import.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOpts {
+    /// What the state keeps.
+    pub state: StateOpts,
+    /// The URL of the replication stream that continues the file, kept for updates, instead of the one its header
+    /// names.
+    pub replication_url: Option<String>,
+    /// The stream's sequence the file is up to, instead of the one its header gives. Without either, it is found from
+    /// the file's timestamp in the stream, as for a planet file; see [`replication_start`].
+    pub sequence: Option<u64>,
+}
+
+/// What an import loaded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    /// Nodes in the node file.
+    pub nodes: u64,
+    /// Nodes with tags, whose tags are kept; none when the state does not keep tags.
+    pub tagged_nodes: u64,
+    /// Ways.
+    pub ways: u64,
+    /// Relations.
+    pub relations: u64,
+}
+
+/// The write transaction of the records, and the bytes written in it.
+struct Writer {
+    txn: WriteTransaction,
+    bytes: usize,
+}
+
+impl Writer {
+    /// A transaction that is committed without waiting for the disk: the import's last commit is the durable one.
+    fn begin(db: &Database) -> Result<Self, redb::Error> {
+        let mut txn = db.begin_write()?;
+        txn.set_durability(Durability::None)?;
+        Ok(Self { txn, bytes: 0 })
+    }
+}
+
+/// Fills a new state. [`push`](Self::push) takes the blocks of a PBF file from any threads, so a caller can fill the
+/// state during a pass of its own over the file, as it fills something else; [`import`](Self::import) reads the file
+/// itself.
+///
+/// The order is: [`create`](Self::create), [`load_nodes`](Self::load_nodes) from the file, which must be sorted by
+/// type and ID, a pass over its blocks that [`push`](Self::push)es each, and [`finish`](Self::finish). Without a file,
+/// a builder made and finished gives an empty state at a replication position, which updates fill with creations.
+pub struct StateBuilder {
+    opts: StateOpts,
+    start: ReplicationStart,
+    id: i64,
+    db: Database,
+    store: PagedStore,
+    writer: Mutex<Writer>,
+    node_ways: Sorter,
+    member_relations: Sorter,
+    nodes: u64,
+    /// The tagged nodes, ways and relations pushed.
+    counts: [AtomicU64; 3],
+}
+
+impl StateBuilder {
+    /// Starts a state in the directory `dir`, made if it is missing, replacing the state that is there, which was
+    /// made at `start`, the place in the stream that its data is at. An update continues from it.
+    ///
+    /// # Errors
+    /// If the directory or the files cannot be made.
+    pub fn create(
+        dir: impl AsRef<Path>,
+        opts: StateOpts,
+        start: ReplicationStart,
+    ) -> Result<Self, StateError> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        remove_node_file(&dir.join(NODES_FILE))?;
+        remove_file(&dir.join(STATE_FILE))?;
+        let db = Database::create(dir.join(STATE_FILE))?;
+        Ok(Self {
+            opts,
+            start,
+            id: random_id(),
+            writer: Mutex::new(Writer::begin(&db)?),
+            db,
+            store: PagedStore::open(dir.join(NODES_FILE))?,
+            node_ways: Sorter::new(dir)?,
+            member_relations: Sorter::new(dir)?,
+            nodes: 0,
+            counts: [const { AtomicU64::new(0) }; 3],
+        })
+    }
+
+    /// Loads the locations of the file's nodes into the node file, which must be done before the blocks are pushed:
+    /// they are what [`nodes`](Self::nodes) gives a pass to resolve ways with. Returns their number.
+    ///
+    /// # Errors
+    /// If the file cannot be read or is not sorted, or the node file cannot be written.
+    pub fn load_nodes(&mut self, pbf: &PbfReader) -> Result<u64, StateError> {
+        self.nodes = pbf.load_nodes(&mut self.store)?;
+        self.store.preload()?;
+        Ok(self.nodes)
+    }
+
+    /// The node file as loaded, for a pass over the file that resolves the locations of ways, as
+    /// [`PbfReader::par_resolve`] does.
+    #[must_use]
+    pub fn nodes(&self) -> &PagedStore {
+        &self.store
+    }
+
+    /// Adds the ways, relations and, if the state keeps tags, the tagged nodes of `block`. Blocks may come in any
+    /// order and from any threads. Objects with negative IDs, which only editors' files have, are left out.
+    ///
+    /// # Errors
+    /// If `state.redb` or the sort's temporary files cannot be written.
+    pub fn push(&self, block: &Block) -> Result<(), StateError> {
+        let tags = self.opts.tags;
+        let rules = &self.opts.area_rules;
+        let (mut nodes, mut ways, mut relations) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut node_ways, mut members) = (Vec::new(), Vec::new());
+        if tags {
+            for n in block.nodes().filter(|n| n.id() >= 0 && n.tags().len() > 0) {
+                let meta = meta_of(n.info());
+                nodes.push(record(n.id(), node_payload(n.tags(), &meta)));
+            }
+        }
+        for w in block.ways().filter(|w| w.id() >= 0) {
+            let refs: Vec<i64> = w.refs().collect();
+            let meta = meta_of(w.info());
+            let details = tags.then(|| (w.tags(), &meta));
+            let payload = way_payload(rules.is_area(w.tags()), refs.iter().copied(), details);
+            ways.push(record(w.id(), payload));
+            node_ways.extend(way_pairs(w.id(), &refs));
+        }
+        for r in block.relations().filter(|r| r.id() >= 0) {
+            let meta = meta_of(r.info());
+            let details = tags.then(|| (r.tags(), &meta));
+            let payload = relation_payload(relation_is_area(r.tags()), r.members(), details);
+            relations.push(record(r.id(), payload));
+            members.extend(r.members().filter_map(|m| {
+                Some((
+                    member_key(m.kind, u64::try_from(m.id).ok()?),
+                    r.id().cast_unsigned(),
+                ))
+            }));
+        }
+        for (count, records) in self.counts.iter().zip([&nodes, &ways, &relations]) {
+            count.fetch_add(records.len() as u64, Ordering::Relaxed);
+        }
+        self.node_ways.extend(node_ways)?;
+        self.member_relations.extend(members)?;
+
+        let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        for (table, mut records) in [(&NODES, nodes), (&WAYS, ways), (&RELATIONS, relations)] {
+            records.sort_unstable();
+            w.bytes += records.iter().map(|r| r.payload.len()).sum::<usize>();
+            table.put(&w.txn, &records, &[])?;
+        }
+        if w.bytes >= COMMIT_BYTES {
+            let full = mem::replace(&mut *w, Writer::begin(&self.db)?);
+            full.txn.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Finishes the state: sorts and writes the pair indexes, and commits the files. The state is whole once this
+    /// returns; before that, opening the directory is an error.
+    ///
+    /// # Errors
+    /// If the sort or a file fails.
+    pub fn finish(mut self) -> Result<ImportStats, StateError> {
+        let t = Instant::now();
+        let writer = self
+            .writer
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        writer.txn.commit()?;
+        NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
+        self.store.set_metadata(ID_KEY, &self.id.to_le_bytes())?;
+        self.store.commit(IMPORT_REVISION)?;
+        let meta = Meta {
+            position: Position {
+                id: self.id,
+                url: self.start.url,
+                sequence: self.start.sequence,
+                timestamp: self.start.timestamp,
+                revision: IMPORT_REVISION,
+            },
+            tags: self.opts.tags,
+            first: self.start.sequence,
+            journal: None,
+        };
+        MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
+            meta::write_all(txn, &meta)
+        })?;
+        let [tagged_nodes, ways, relations] = self.counts.map(AtomicU64::into_inner);
+        info!(secs = t.elapsed().as_secs_f32(), "finished the state");
+        Ok(ImportStats {
+            nodes: self.nodes,
+            tagged_nodes,
+            ways,
+            relations,
+        })
+    }
+
+    /// Imports the PBF file `pbf`, which must be sorted by type and ID, into a new state in `dir`: [`create`](Self::create),
+    /// [`load_nodes`](Self::load_nodes), a pass that [`push`](Self::push)es every block, and [`finish`](Self::finish).
+    /// `replication`, the stream the file continues in, finds the file's sequence when its header gives none; see
+    /// [`replication_start`].
+    ///
+    /// # Errors
+    /// If the file cannot be read or its sequence cannot be found, or the state cannot be written.
+    pub fn import(
+        dir: impl AsRef<Path>,
+        pbf: impl AsRef<Path>,
+        replication: Option<&Replication>,
+        opts: &ImportOpts,
+    ) -> Result<ImportStats, StateError> {
+        let reader = PbfReader::open(pbf)?;
+        let start = replication_start(
+            reader.header(),
+            opts.replication_url.as_deref(),
+            opts.sequence,
+            replication,
+        )?;
+        let mut builder = Self::create(dir, opts.state.clone(), start)?;
+        builder.load_nodes(&reader)?;
+        reader.par_unordered(Select::all(), |block| Ok(builder.push(&block)?))?;
+        builder.finish()
+    }
+}
+
+fn record(id: i64, payload: Vec<u8>) -> Record {
+    Record {
+        id: id.cast_unsigned(),
+        payload,
+    }
+}
+
+fn remove_file(path: &PathBuf) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}

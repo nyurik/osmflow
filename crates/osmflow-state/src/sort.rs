@@ -1,4 +1,4 @@
-//! Sorting more records than fit in memory: runs of [`RUN`] records are sorted and written to temporary files, then
+//! Sorting more records than fit in memory: runs of a fixed number of records are sorted and written to temporary files, then
 //! merged.
 
 use std::cmp::Reverse;

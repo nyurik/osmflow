@@ -17,6 +17,9 @@ use std::{fmt, thread};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
+pub use osmflow_state::{FollowOpts, Stop, StopReason, UpdateOpts, UpdateStats};
+#[cfg(feature = "signals")]
+pub use osmflow_state::{Signal, SignalError, SignalGuard};
 use postgres::Client;
 
 pub use crate::db::{DbState, NodeIds, TableLayout};
@@ -25,9 +28,6 @@ pub use crate::follow::FollowError;
 pub use crate::import::{ImportOpts, ImportStats};
 pub use crate::rebuild::{Rebuild, RebuildStats};
 pub use crate::tls::TlsError;
-pub use osmflow_state::{FollowOpts, Stop, StopReason, UpdateOpts, UpdateStats};
-#[cfg(feature = "signals")]
-pub use osmflow_state::{Signal, SignalError, SignalGuard};
 
 /// A database kept current from replication, and the directory of its node file and reverse index.
 #[derive(Clone)]

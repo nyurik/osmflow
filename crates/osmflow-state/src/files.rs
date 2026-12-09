@@ -31,3 +31,10 @@ pub fn random_id() -> i64 {
     h.write_u128(now.map_or(0, |d| d.as_nanos()));
     (h.finish() >> 1).cast_signed()
 }
+
+/// The node file's name in a state's directory.
+pub(crate) const NODES_FILE: &str = "nodes.cache";
+/// The `redb` file's name in a state's directory.
+pub(crate) const STATE_FILE: &str = "state.redb";
+/// The node file's metadata entry with the state's identity.
+pub(crate) const ID_KEY: &str = "osmflow-state.id";

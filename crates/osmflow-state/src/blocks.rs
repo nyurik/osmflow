@@ -5,6 +5,8 @@
 //! table's [`Codec`].
 
 use std::marker::PhantomData;
+use std::ops::RangeInclusive;
+use std::vec;
 
 use rayon::prelude::*;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, TableError, WriteTransaction};
@@ -41,6 +43,16 @@ pub trait Snapshot {
     /// If `redb` fails to read.
     fn blocks(&self, table: &'static str, keys: &[u64])
     -> Result<Vec<(u64, Vec<u8>)>, redb::Error>;
+
+    /// The first block of the table with a number in `keys`, if there is one.
+    ///
+    /// # Errors
+    /// If `redb` fails to read.
+    fn next_block(
+        &self,
+        table: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error>;
 }
 
 /// Copies the values of `keys` out of a table.
@@ -57,11 +69,35 @@ fn read(
     Ok(out)
 }
 
+/// The first entry of a table with a key in `keys`.
+fn first(
+    table: &impl ReadableTable<u64, &'static [u8]>,
+    keys: RangeInclusive<u64>,
+) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+    Ok(table
+        .range(keys)?
+        .next()
+        .transpose()?
+        .map(|(k, v)| (k.value(), v.value().to_vec())))
+}
+
 impl Snapshot for ReadTransaction {
     fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
         match self.open_table(table(name)) {
             Ok(t) => read(&t, keys),
             Err(TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn next_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        match self.open_table(table(name)) {
+            Ok(t) => first(&t, keys),
+            Err(TableError::TableDoesNotExist(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -71,6 +107,23 @@ impl Snapshot for WriteTransaction {
     fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
         read(&self.open_table(table(name))?, keys)
     }
+
+    fn next_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        first(&self.open_table(table(name))?, keys)
+    }
+}
+
+/// `ids` sorted without repeats, and the numbers of the blocks they fall in.
+fn sorted_with_blocks(mut ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    ids.sort_unstable();
+    ids.dedup();
+    let mut blocks: Vec<u64> = ids.iter().map(|id| id / BLOCK).collect();
+    blocks.dedup();
+    (ids, blocks)
 }
 
 /// A table of blocks, with the items `C` codes.
@@ -93,11 +146,7 @@ impl<C: Codec> Blocks<C> {
         snapshot: &impl Snapshot,
         ids: impl IntoIterator<Item = u64>,
     ) -> Result<Vec<C::Item>, redb::Error> {
-        let mut ids: Vec<u64> = ids.into_iter().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut blocks: Vec<u64> = ids.iter().map(|id| id / BLOCK).collect();
-        blocks.dedup();
+        let (ids, blocks) = sorted_with_blocks(ids.into_iter().collect());
         let mut out = Vec::new();
         for (block, bytes) in snapshot.blocks(self.name, &blocks)? {
             out.extend(
@@ -107,6 +156,44 @@ impl<C: Codec> Blocks<C> {
             );
         }
         Ok(out)
+    }
+
+    /// The items with IDs in `ids`, in ID order, read a block at a time as the iterator goes.
+    pub(crate) fn scan<'a, S: Snapshot>(
+        &self,
+        snapshot: &'a S,
+        ids: RangeInclusive<u64>,
+    ) -> Scan<'a, S, C> {
+        Scan {
+            name: self.name,
+            snapshot,
+            next: *ids.start() / BLOCK,
+            last: *ids.end() / BLOCK,
+            ids,
+            items: Vec::new().into_iter(),
+        }
+    }
+
+    /// Writes `puts`, which are sorted by ID, over the items with their IDs or as new ones, and removes the items
+    /// with the IDs `deletes`, which are sorted.
+    pub(crate) fn put(
+        &self,
+        txn: &WriteTransaction,
+        puts: &[C::Item],
+        deletes: &[u64],
+    ) -> Result<(), redb::Error> {
+        let (ids, blocks) = sorted_with_blocks(
+            puts.iter()
+                .map(C::id)
+                .chain(deletes.iter().copied())
+                .collect(),
+        );
+        self.edit(txn, blocks, |block, items| {
+            let replaced = in_block(&ids, |&id| id, block);
+            items.retain(|i| replaced.binary_search(&C::id(i)).is_err());
+            items.extend_from_slice(in_block(puts, C::id, block));
+            items.sort_unstable();
+        })
     }
 
     /// Changes the blocks `blocks`, which are sorted: `edit` gets each one's items and its number, and what it leaves is
@@ -149,6 +236,45 @@ impl<C: Codec> Blocks<C> {
             table.insert(block, value.as_slice())?;
         }
         Ok(())
+    }
+}
+
+/// The items of a range of IDs, from [`Blocks::scan`].
+pub(crate) struct Scan<'a, S, C: Codec> {
+    name: &'static str,
+    snapshot: &'a S,
+    ids: RangeInclusive<u64>,
+    /// The next block to read, and the last.
+    next: u64,
+    last: u64,
+    items: vec::IntoIter<C::Item>,
+}
+
+impl<S: Snapshot, C: Codec> Iterator for Scan<'_, S, C> {
+    type Item = Result<C::Item, redb::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            for item in self.items.by_ref() {
+                if self.ids.contains(&C::id(&item)) {
+                    return Some(Ok(item));
+                }
+            }
+            if self.next > self.last {
+                return None;
+            }
+            match self.snapshot.next_block(self.name, self.next..=self.last) {
+                Err(e) => {
+                    self.next = self.last + 1;
+                    return Some(Err(e));
+                }
+                Ok(None) => self.next = self.last + 1,
+                Ok(Some((block, bytes))) => {
+                    self.next = block + 1;
+                    self.items = C::decode(block, &bytes).into_iter();
+                }
+            }
+        }
     }
 }
 

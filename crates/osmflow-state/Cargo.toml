@@ -19,7 +19,7 @@ signals = ["dep:ctrlc"]
 [dependencies]
 crossbeam-channel.workspace = true
 ctrlc = { workspace = true, optional = true }
-osmflow = { workspace = true, features = ["nodes", "osc", "pbf"] }
+osmflow = { workspace = true, features = ["geometry", "osc"] }
 rayon.workspace = true
 redb.workspace = true
 tempfile.workspace = true

@@ -2,13 +2,16 @@
 //! numbers are zigzag-encoded first, so small steps either way are short.
 
 /// Appends `v`.
-#[expect(clippy::cast_possible_truncation, reason = "the low 7 bits, by design")]
 pub fn varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
+    loop {
+        let low = (v & 0x7f) as u8;
         v >>= 7;
+        if v == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
     }
-    out.push(v as u8);
 }
 
 /// Reads one number from the front of `b`, leaving the rest; 0, with nothing left, if `b` is empty or damaged.
