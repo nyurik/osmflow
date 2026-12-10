@@ -292,17 +292,24 @@ fn details(c: &mut Cursor<'_>) -> Option<Details> {
     Some(Details { tags, meta })
 }
 
+/// The details a record's flags say it has, if it does; an error if they are damaged.
+fn optional_details(flags: u8, c: &mut Cursor<'_>) -> Result<Option<Details>, Damaged> {
+    if flags & DETAILS == 0 {
+        return Ok(None);
+    }
+    details(c).map(Some).ok_or(Damaged)
+}
+
+/// A payload that cannot be read.
+struct Damaged;
+
 impl WayRecord {
     /// The way of a record; none if its payload is damaged.
     pub(crate) fn decode(r: &Record) -> Option<Self> {
         let mut c = Cursor::new(&r.payload);
         let flags = c.byte()?;
         let nodes = unpack_ids(c.bytes()?)?;
-        let details = if flags & DETAILS != 0 {
-            Some(details(&mut c)?)
-        } else {
-            None
-        };
+        let details = optional_details(flags, &mut c).ok()?;
         c.is_empty().then_some(Self {
             id: r.id.cast_signed(),
             nodes,
@@ -329,11 +336,7 @@ impl RelationRecord {
                 })
             })
             .collect::<Option<_>>()?;
-        let details = if flags & DETAILS != 0 {
-            Some(details(&mut c)?)
-        } else {
-            None
-        };
+        let details = optional_details(flags, &mut c).ok()?;
         c.is_empty().then_some(Self {
             id: r.id.cast_signed(),
             members,
