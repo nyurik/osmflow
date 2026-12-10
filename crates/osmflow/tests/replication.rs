@@ -767,3 +767,46 @@ mod http {
         );
     }
 }
+
+#[test]
+fn pruning_deletes_cached_files_before_a_sequence_and_never_a_local_stream() {
+    let cache = temp_dir("replication-prune");
+    let files = stream(2002, 1998..=2002, 1);
+    let repl = Replication::remote(BASE, &cache, Mock::new(&files));
+    assert_eq!(
+        sequences(repl.diffs(1998..).unwrap()),
+        [1998, 1999, 2000, 2001, 2002]
+    );
+    let before = files_in(&cache);
+    assert_eq!(before.len(), 11, "{before:?}");
+
+    // A local stream over the same files is the user's own: nothing is deleted
+    assert_eq!(Replication::local(&cache).prune_before(2001).unwrap(), 0);
+    assert_eq!(files_in(&cache), before);
+
+    // 1998, 1999 and 2000 go, 2001's files and later stay, with `state.txt`; the emptied directory goes
+    assert_eq!(repl.prune_before(2001).unwrap(), 6);
+    assert_eq!(
+        files_in(&cache),
+        [
+            "000/002/001.osc.gz",
+            "000/002/001.state.txt",
+            "000/002/002.osc.gz",
+            "000/002/002.state.txt",
+            "state.txt",
+        ]
+    );
+    assert!(!cache.join("000/001").exists());
+    // A second pass finds nothing, and a sequence before them all deletes nothing
+    assert_eq!(repl.prune_before(2001).unwrap(), 0);
+    assert_eq!(repl.prune_before(0).unwrap(), 0);
+
+    // What was pruned is downloaded again
+    let mock = Mock::new(&files);
+    let again = Replication::remote(BASE, &cache, mock.clone());
+    assert_eq!(again.diff(1999).unwrap().state.sequence, 1999);
+    assert_eq!(
+        mock.requests(),
+        ["state.txt", "000/001/999.state.txt", "000/001/999.osc.gz"]
+    );
+}

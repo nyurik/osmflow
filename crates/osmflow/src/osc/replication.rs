@@ -245,6 +245,49 @@ impl Replication {
         self.source.remote.is_some()
     }
 
+    /// Deletes the cached diff and state files of the sequences before `sequence`, from a stream read from a server,
+    /// and returns how many files it deleted. The state file and diff of `sequence` itself, and every later one, stay,
+    /// as do `state.txt` and files that are not a diff or a state file. A stream read from a local directory is never
+    /// touched: those are the user's own files, and this returns 0.
+    ///
+    /// A server's cache otherwise grows with every diff, about 100 MB a day for the planet's minute diffs. A diff
+    /// that was deleted and is needed again is downloaded again, as any file missing from the cache is. Directories
+    /// left empty are removed.
+    ///
+    /// # Errors
+    /// If the cache cannot be read, or a file in it cannot be deleted.
+    pub fn prune_before(&self, sequence: u64) -> Result<u64> {
+        if !self.is_remote() {
+            return Ok(0);
+        }
+        let mut deleted = 0;
+        for (group, dir) in numbered_dirs(&self.source.dir)? {
+            if group.saturating_mul(1_000_000) >= sequence {
+                continue;
+            }
+            for (part, dir) in numbered_dirs(&dir)? {
+                if group * 1_000_000 + part * 1000 >= sequence {
+                    continue;
+                }
+                for file in fs::read_dir(&dir)? {
+                    let path = file?.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let relative = format!("{group:03}/{part:03}/{name}");
+                    let is_cached = name.ends_with(".osc.gz") || name.ends_with(".state.txt");
+                    if is_cached && path_sequence(&relative).is_some_and(|s| s < sequence) {
+                        fs::remove_file(&path)?;
+                        deleted += 1;
+                    }
+                }
+                // Fails when files that stay are in it, which is as it should be
+                drop(fs::remove_dir(&dir));
+            }
+            drop(fs::remove_dir(&dir));
+        }
+        debug!(before = sequence, deleted, "pruned the cache");
+        Ok(deleted)
+    }
+
     /// The local directory: the source, or the cache.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -328,6 +371,26 @@ impl Replication {
             done: false,
         })
     }
+}
+
+/// The subdirectories of `dir` named by a number of three digits or more, as a replication stream's are, with their
+/// numbers.
+fn numbered_dirs(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let number = entry
+            .file_name()
+            .to_str()
+            .filter(|n| n.len() >= 3 && n.bytes().all(|d| d.is_ascii_digit()))
+            .and_then(|n| n.parse().ok());
+        if let Some(number) = number
+            && entry.file_type()?.is_dir()
+        {
+            found.push((number, entry.path()));
+        }
+    }
+    Ok(found)
 }
 
 fn spawn(f: impl FnOnce() + Send + 'static) -> Result<()> {
