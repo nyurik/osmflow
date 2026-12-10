@@ -213,7 +213,6 @@ pub(crate) fn step(from: Location, to: Location) -> (u64, u64) {
     )
 }
 
-#[expect(clippy::cast_possible_truncation)]
 #[inline]
 pub(crate) fn apply(from: Location, (dlat, dlon): (u64, u64)) -> Result<Location, Damaged> {
     let step = |from: i32, d: u64| {

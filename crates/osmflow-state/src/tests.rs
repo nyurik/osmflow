@@ -177,7 +177,7 @@ impl Sink for Log {
             ],
             moved_ways: batch.moved_ways.to_vec(),
             moved_relations: batch.moved_relations.to_vec(),
-            locations: batch.reader.locations(&(1..=9).collect::<Vec<_>>()),
+            locations: batch.reader.locations(&(1..=9).collect::<Vec<_>>()).unwrap(),
             ways: batch.reader.ways(&(10..=13).collect::<Vec<_>>()).unwrap(),
         });
         self.applied = Some(Applied {
@@ -218,7 +218,7 @@ fn dump(state: &State) -> Dump {
         .flat_map(|kind| ids.iter().map(move |&id| (kind, id)))
         .collect();
     Dump {
-        locations: r.locations(&ids),
+        locations: r.locations(&ids).unwrap(),
         ways: r.ways_in(..).collect::<Result<_, _>>().unwrap(),
         relations: r.relations_in(..).collect::<Result<_, _>>().unwrap(),
         nodes: r.tagged_nodes_in(..).collect::<Result<_, _>>().unwrap(),
@@ -610,7 +610,7 @@ fn an_empty_state_is_filled_by_creations_from_a_stream() {
     );
     let r = state.reader().unwrap();
     assert_eq!(r.ways(&[5]).unwrap()[0].nodes, [1, 2]);
-    assert_eq!(r.location(2), Some(Location::new(21_000_000, 21_000_000)));
+    assert_eq!(r.location(2).unwrap(), Some(Location::new(21_000_000, 21_000_000)));
     assert_eq!(r.tagged_nodes(&[1, 2]).unwrap().len(), 1);
     assert_eq!(r.relations_with(&[(Way, 5)]).unwrap()[0].relation, 9);
 }
@@ -852,6 +852,71 @@ fn damaged_values_are_errors_not_zeros() {
         ),
         "{err}"
     );
+}
+
+/// A sink that reads the locations of nodes 1 to 3 and keeps what it was given: a batch it applies is committed.
+#[derive(Default)]
+struct Reading {
+    applied: Option<Applied>,
+    committed: Vec<u64>,
+}
+
+impl Sink for Reading {
+    type Error = StateStoreError;
+
+    fn applied(&mut self) -> Result<Option<Applied>, StateStoreError> {
+        Ok(self.applied)
+    }
+
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), StateStoreError> {
+        batch.reader.locations(&[1, 2, 3])?;
+        self.committed.push(batch.revision);
+        self.applied = Some(Applied {
+            id: batch.id,
+            revision: batch.revision,
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn a_batch_that_read_a_damaged_page_is_committed_by_neither_side() {
+    let dir = TempDir::new().unwrap();
+    let objects = [
+        node(1, 10, 10),
+        node(2, 20, 20),
+        node(3, 30, 30),
+        way(10, &[1, 2]).tag("highway", "path"),
+    ];
+    import(dir.path(), &objects, true);
+    // The diff moves no node, so the state itself reads none: only the sink meets the damage
+    let diff = [(Do::Modify, way(10, &[1, 2, 3]).tag("highway", "path").ver(2))];
+    let replication = stream(&dir.path().join("diffs"), 101, &[&diff]);
+    // Past the page's header and block table: the block's mask and numbers become overlong
+    let cache = state_dir(dir.path()).join("nodes.cache");
+    let mut bytes = fs::read(&cache).unwrap();
+    let at = 4096 + 24 + 6 + 3;
+    bytes[at..at + 22].fill(0xff);
+    fs::write(&cache, bytes).unwrap();
+
+    let mut sink = Reading::default();
+    for attempt in 0..3 {
+        // a new process each time: the state remembers nothing of the last
+        let mut state = State::open(state_dir(dir.path())).unwrap();
+        let err = state
+            .update(&replication, &mut sink, &UpdateOpts::default())
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                UpdateError::Sink(StateStoreError::Nodes(e)) if e.to_string().contains("page 1")
+            ),
+            "attempt {attempt}: {err}"
+        );
+        assert_eq!(sink.committed, Vec::<u64>::new());
+        assert_eq!(state.position().unwrap().revision, 1);
+        assert_eq!(state.position().unwrap().sequence, 100);
+    }
 }
 
 /// What a sink that says it is at `applied` makes of the next update.

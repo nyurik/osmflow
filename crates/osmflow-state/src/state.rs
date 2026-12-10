@@ -290,6 +290,10 @@ impl State {
         let (changes, last_state) = read_diffs(replication, sequences.clone())?;
         let timestamp = last_state.map(|s| s.timestamp);
         let moved = moved_nodes(&self.store, &changes);
+        // A damaged page reads as missing nodes: the journal would keep none for the nodes in it, and the sink would
+        // see none. This fails the batch before it is journaled, whatever process found the damage; the sink checks
+        // its own reads through the reader's contract
+        self.store.check().map_err(StateStoreError::from)?;
         let (first, last) = sequences.clone().into_inner();
         if again.is_none() {
             let old = moved.iter().map(|m| (m.id, m.old)).collect();
@@ -335,7 +339,8 @@ impl State {
             })
             .map_err(UpdateError::Sink)?;
         }
-        // A damaged node file reads as missing nodes, which would not fail the batch otherwise
+        // A sink that read a damaged page without failing, as one that ignores the reader's errors does, fails the batch
+        // here, before either side commits
         self.store.check().map_err(StateStoreError::from)?;
         self.crash_point(4)?;
         txn.commit().map_err(StateStoreError::from)?;

@@ -2,9 +2,8 @@
 
 use std::time::Instant;
 
-use osmflow::nodes::prelude::*;
 use osmflow::{Location, Timestamp};
-use osmflow_state::{Applied, Batch, Edit, Sink};
+use osmflow_state::{Applied, Batch, Edit, LocationReader, Sink};
 use postgres::{Client, Transaction};
 use tracing::debug;
 
@@ -92,7 +91,7 @@ fn plan(batch: &Batch<'_>, layout: TableLayout, rev: i32) -> Result<Plan, SyncEr
     plan.ways.rows = Rows::new(layout);
     plan.geoms = Rows::new(layout);
     let mut reader = batch.reader.node_reader();
-    let mut locs = Vec::new();
+    let mut locs = Locations::default();
     for (&id, Edit { deleted, object: n }) in changes.nodes() {
         if *deleted || n.tags.is_empty() {
             plan.nodes.deleted.push(id);
@@ -108,8 +107,8 @@ fn plan(batch: &Batch<'_>, layout: TableLayout, rev: i32) -> Result<Plan, SyncEr
             plan.ways.deleted.push(id);
         } else {
             plan.ways.written.push(id);
-            let complete = locate(&mut reader, &w.refs, &mut locs);
-            let line = complete.then_some(&locs[..]);
+            let complete = locate(&mut reader, &w.refs, &mut locs)?;
+            let line = complete.then_some(&locs.line[..]);
             let nodes = w.refs.iter().copied();
             plan.ways
                 .rows
@@ -117,11 +116,11 @@ fn plan(batch: &Batch<'_>, layout: TableLayout, rev: i32) -> Result<Plan, SyncEr
         }
     }
     for way in batch.reader.ways(batch.moved_ways)? {
-        let complete = locate(&mut reader, &way.nodes, &mut locs);
+        let complete = locate(&mut reader, &way.nodes, &mut locs)?;
         plan.geoms
             .row(2)
             .i64(way.id)
-            .line(complete.then_some(&locs[..]));
+            .line(complete.then_some(&locs.line[..]));
         plan.moved_ways.push(way.id);
     }
     for (&id, Edit { deleted, object: r }) in changes.relations() {
@@ -255,14 +254,22 @@ fn upsert(
     Ok(())
 }
 
-/// Puts the locations of `refs` in `locs`; false if one is missing.
-fn locate(reader: &mut impl NodeReader, refs: &[i64], locs: &mut Vec<Location>) -> bool {
-    locs.clear();
-    refs.iter().all(|&r| {
-        u64::try_from(r)
-            .ok()
-            .and_then(|r| reader.get(r))
-            .map(|l| locs.push(l))
-            .is_some()
-    })
+/// The locations a way's nodes have, and the buffers they are read into.
+#[derive(Default)]
+struct Locations {
+    found: Vec<Option<Location>>,
+    line: Vec<Location>,
+}
+
+/// Puts the locations of `refs` in `locs.line`; false if one is missing. A damaged node file is an error, never a
+/// missing node: a batch that read it is not committed.
+fn locate(
+    reader: &mut LocationReader<'_>,
+    refs: &[i64],
+    locs: &mut Locations,
+) -> Result<bool, SyncError> {
+    reader.locations(refs, &mut locs.found)?;
+    locs.line.clear();
+    locs.line.extend(locs.found.iter().flatten());
+    Ok(locs.line.len() == refs.len())
 }

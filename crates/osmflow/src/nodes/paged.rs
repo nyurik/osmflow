@@ -1618,7 +1618,7 @@ mod tests {
         let mut reported = 0;
         for round in 0..60 {
             let mut bytes = clean.clone();
-            for _ in 0..1 + round % 8 {
+            for _ in 0..=round % 8 {
                 let at = rng.random_range(PAGE_SIZE..bytes.len());
                 bytes[at] = if round % 3 == 0 { 0xff } else { rng.random() };
             }

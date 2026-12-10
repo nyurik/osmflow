@@ -87,6 +87,35 @@ pub struct Reader<'a> {
     pub(crate) tags: bool,
 }
 
+/// Reads node locations for one thread, from [`Reader::node_reader`]. It keeps the blocks it read decoded, so it is
+/// faster than [`Reader::locations`] for many lookups, such as a batch's ways; it has the same contract, and checks
+/// the node file's pages once per call.
+pub struct LocationReader<'a> {
+    store: &'a PagedStore,
+    reader: PagedReader<'a>,
+}
+
+impl LocationReader<'_> {
+    /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
+    /// is not in the file.
+    ///
+    /// # Errors
+    /// [`StateStoreError::Nodes`] naming the page, if a page a lookup needed cannot be decoded, as
+    /// [`Reader::location`] does. `found` is then not to be used.
+    pub fn locations(
+        &mut self,
+        ids: &[i64],
+        found: &mut Vec<Option<Location>>,
+    ) -> Result<(), StateStoreError> {
+        found.clear();
+        found.extend(ids.iter().map(|&id| {
+            let id = u64::try_from(id).ok()?;
+            self.reader.get(id)
+        }));
+        Ok(self.store.check()?)
+    }
+}
+
 /// The IDs of `range` that can be kept: not below 0. Empty if none are.
 fn ids(range: impl RangeBounds<i64>) -> RangeInclusive<u64> {
     const NONE: RangeInclusive<u64> = RangeInclusive::new(1, 0);
@@ -118,28 +147,35 @@ impl Reader<'_> {
         self.tags
     }
 
-    /// A reader of node locations for one thread, faster than [`location`](Self::location) for many lookups.
+    /// A reader of node locations for one thread, faster than [`locations`](Self::locations) for many lookups, as
+    /// a way's nodes are mostly in a few blocks.
     #[must_use]
-    pub fn node_reader(&self) -> PagedReader<'_> {
-        self.store.reader()
+    pub fn node_reader(&self) -> LocationReader<'_> {
+        LocationReader {
+            store: self.store,
+            reader: self.store.reader(),
+        }
     }
 
     /// The location of node `id`, none if it is not in the file.
-    #[must_use]
-    pub fn location(&self, id: i64) -> Option<Location> {
-        self.store.get(u64::try_from(id).ok()?)
+    ///
+    /// # Errors
+    /// [`StateStoreError::Nodes`] naming the page, if a page the lookup needed cannot be decoded, which would
+    /// otherwise read as a missing node.
+    pub fn location(&self, id: i64) -> Result<Option<Location>, StateStoreError> {
+        let found = u64::try_from(id).ok().and_then(|id| self.store.get(id));
+        self.store.check()?;
+        Ok(found)
     }
 
     /// The locations of the nodes `ids`, in the same order: none for a node that is not in the file.
-    #[must_use]
-    pub fn locations(&self, ids: &[i64]) -> Vec<Option<Location>> {
-        let mut reader = self.store.reader();
-        ids.iter()
-            .map(|&id| {
-                let id = u64::try_from(id).ok()?;
-                reader.get(id)
-            })
-            .collect()
+    ///
+    /// # Errors
+    /// As [`location`](Self::location): a lookup never gives a damaged page's nodes as missing.
+    pub fn locations(&self, ids: &[i64]) -> Result<Vec<Option<Location>>, StateStoreError> {
+        let mut found = Vec::with_capacity(ids.len());
+        self.node_reader().locations(ids, &mut found)?;
+        Ok(found)
     }
 
     /// The ways `ids`, which exist.
