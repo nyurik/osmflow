@@ -820,6 +820,59 @@ fn a_state_open_elsewhere_is_in_use() {
     State::open(&state_files).unwrap();
 }
 
+#[test]
+fn a_new_state_does_not_replace_files_that_are_open_elsewhere() {
+    let dir = TempDir::new().unwrap();
+    let state_files = state_dir(dir.path());
+    let (_, _, state) = started(dir.path(), true);
+    let pbf_file = dir.path().join("in.osm.pbf");
+    let files =
+        || ["state.redb", "nodes.cache"].map(|f| fs::metadata(state_files.join(f)).unwrap().len());
+    let before = files();
+    // The state is held open, as a follow holds it
+    let start = ReplicationStart {
+        url: None,
+        sequence: 1,
+        timestamp: None,
+    };
+    let err = StateBuilder::create(&state_files, true, start)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, StateStoreError::Files(FilesError::InUse(_))),
+        "{err}"
+    );
+    let import_opts = ImportOpts {
+        sequence: Some(100),
+        ..ImportOpts::default()
+    };
+    let err = StateBuilder::import(&state_files, &pbf_file, None, &import_opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, StateStoreError::Files(FilesError::InUse(_))),
+        "{err}"
+    );
+    // Nothing was removed or changed, and the open state is still the state
+    assert_eq!(files(), before);
+    state.position().unwrap();
+    drop(state);
+    // The node file alone held by another store is enough
+    let nodes_path = state_files.join("nodes.cache");
+    let nodes = PagedStore::open(&nodes_path).unwrap();
+    let err = StateBuilder::import(&state_files, &pbf_file, None, &import_opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, StateStoreError::Files(FilesError::InUse(path)) if *path == nodes_path),
+        "{err}"
+    );
+    drop(nodes);
+    // Once nothing holds them, the files are replaced
+    StateBuilder::import(&state_files, &pbf_file, None, &import_opts).unwrap();
+    State::open(&state_files).unwrap();
+}
+
 fn meta_table() -> TableDefinition<'static, &'static str, &'static [u8]> {
     TableDefinition::new("meta")
 }

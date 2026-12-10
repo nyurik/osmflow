@@ -5,6 +5,12 @@ use std::path::Path;
 use std::time::SystemTime;
 use std::{fs, io};
 
+use osmflow::nodes::prelude::*;
+use osmflow::nodes::{NodeStoreError, PagedStore};
+use redb::Database;
+
+use crate::{FilesError, StateStoreError};
+
 /// Removes a node file, with the files kept beside it.
 ///
 /// # Errors
@@ -19,6 +25,40 @@ pub(crate) fn remove_node_file(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Opens `state.redb`, which is [`FilesError::InUse`] if another process or state holds it open.
+pub(crate) fn open_db(path: &Path) -> Result<Database, StateStoreError> {
+    match Database::open(path) {
+        Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
+            Err(FilesError::InUse(path.to_owned()).into())
+        }
+        result => Ok(result?),
+    }
+}
+
+/// Opens the node file, which is [`FilesError::InUse`] if another process or state holds it open.
+pub(crate) fn open_store(path: &Path) -> Result<PagedStore, StateStoreError> {
+    match PagedStore::open(path) {
+        Err(NodeStoreError::Locked(path)) => Err(FilesError::InUse(path).into()),
+        result => Ok(result?),
+    }
+}
+
+/// Fails with [`FilesError::InUse`] if another process or state holds a file of the state in `dir` open, which a new
+/// state must not replace. Files that are missing, or that cannot be opened for another reason, are no one's.
+pub(crate) fn ensure_unused(dir: &Path) -> Result<(), StateStoreError> {
+    let (db_path, nodes_path) = (dir.join(STATE_FILE), dir.join(NODES_FILE));
+    let opened = [
+        db_path.exists().then(|| open_db(&db_path).map(drop)),
+        nodes_path
+            .exists()
+            .then(|| open_store(&nodes_path).map(drop)),
+    ];
+    match opened.into_iter().flatten().find_map(Result::err) {
+        Some(e @ StateStoreError::Files(FilesError::InUse(_))) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A random positive identity for new data, which the files made with it carry. `RandomState` is keyed from the

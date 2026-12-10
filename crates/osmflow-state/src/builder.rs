@@ -14,7 +14,7 @@ use redb::{Database, Durability, WriteTransaction};
 use tracing::info;
 
 use crate::blocks::Blocks;
-use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, random_id, remove_node_file};
+use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, ensure_unused, random_id, remove_node_file};
 use crate::meta::{self, Meta, Position};
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
 use crate::records::{
@@ -127,7 +127,8 @@ impl StateBuilder {
     /// made at `start`, the place in the stream that its data is at. An update continues from it.
     ///
     /// # Errors
-    /// If the directory or the files cannot be made.
+    /// If the directory or the files cannot be made. If a state that is there is open in another process or state,
+    /// it is [`FilesError::InUse`](crate::FilesError::InUse), and nothing is removed.
     pub fn create(
         dir: impl AsRef<Path>,
         tags: bool,
@@ -135,6 +136,7 @@ impl StateBuilder {
     ) -> Result<Self, StateStoreError> {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
+        ensure_unused(dir)?;
         remove_node_file(&dir.join(NODES_FILE))?;
         remove_file(&dir.join(STATE_FILE))?;
         let db = Database::create(dir.join(STATE_FILE))?;
@@ -286,7 +288,8 @@ impl StateBuilder {
     /// [`replication_start`].
     ///
     /// # Errors
-    /// If the file cannot be read or its sequence cannot be found, or the state cannot be written.
+    /// If the file cannot be read or its sequence cannot be found, or the state cannot be written. As for
+    /// [`create`](Self::create), a state in use elsewhere is [`FilesError::InUse`](crate::FilesError::InUse).
     pub fn import(
         dir: impl AsRef<Path>,
         pbf: impl AsRef<Path>,

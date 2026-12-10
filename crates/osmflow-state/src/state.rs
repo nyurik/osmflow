@@ -4,14 +4,14 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Instant;
 
+use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::nodes::{NodeStoreError, PagedStore};
 use osmflow::osc::Replication;
 use redb::{Database, ReadableDatabase as _};
 use tracing::{debug, info, warn};
 
 use crate::blocks::{ReadSnapshot, WriteSnapshot};
-use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
+use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, open_db, open_store};
 use crate::follow::follow_with;
 use crate::meta::{self, FORMAT, Journal, Meta, Position};
 use crate::reader::Snap;
@@ -58,13 +58,7 @@ impl State {
                 return Err(FilesError::Missing(path.clone()).into());
             }
         }
-        let db = match Database::open(&db_path) {
-            Ok(db) => db,
-            Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
-                return Err(FilesError::InUse(db_path).into());
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let db = open_db(&db_path)?;
         let Some((format, meta)) = meta::read(&db)? else {
             return Err(FilesError::NotImported(db_path).into());
         };
@@ -75,11 +69,7 @@ impl State {
             }
             .into());
         }
-        let store = match PagedStore::open(&nodes_path) {
-            Ok(store) => store,
-            Err(NodeStoreError::Locked(path)) => return Err(FilesError::InUse(path).into()),
-            Err(e) => return Err(e.into()),
-        };
+        let store = open_store(&nodes_path)?;
         let state = meta.position.id;
         let nodes = store
             .metadata()
