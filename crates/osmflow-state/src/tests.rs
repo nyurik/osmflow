@@ -1482,13 +1482,15 @@ fn a_time_limit_that_has_passed_applies_nothing() {
 #[test]
 fn follow_waits_for_newer_diffs_until_the_time_limit() {
     let dir = TempDir::new().unwrap();
-    // Long enough for the one batch to start before it, even on a slow machine
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    // The limit counts from here, after the import: long enough for the one batch to start before it, even on a slow
+    // machine
     let opts = FollowOpts {
         wait: Duration::from_millis(20),
         stop: Stop::new().with_max_runtime(Duration::from_secs(1)),
         ..FollowOpts::default()
     };
-    let (total, ..) = follow_in(dir.path(), &opts, None);
+    let total = state.follow(&replication, &mut log, &opts).unwrap();
     // It applied all three diffs, then waited and ended at the limit, up to date
     assert_eq!((total.diffs, total.sequence, total.stopped), (3, 103, None));
 }
@@ -1496,19 +1498,21 @@ fn follow_waits_for_newer_diffs_until_the_time_limit() {
 #[test]
 fn a_time_limit_that_passes_during_the_last_batch_ends_the_follow_up_to_date() {
     let dir = TempDir::new().unwrap();
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    // The limit counts from here, after the import
     let stop = Stop::new().with_max_runtime(Duration::from_secs(1));
     let watch = stop.clone();
-    let opts = FollowOpts {
-        stop,
-        ..FollowOpts::default()
-    };
-    let wait: Box<dyn Fn()> = Box::new(move || {
+    log.after = Some(Box::new(move || {
         // The batch has every diff, and the limit passes before the loop looks again
         while watch.reason().is_none() {
             thread::sleep(Duration::from_millis(10));
         }
-    });
-    let (total, ..) = follow_in(dir.path(), &opts, Some(wait));
+    }));
+    let opts = FollowOpts {
+        stop,
+        ..FollowOpts::default()
+    };
+    let total = state.follow(&replication, &mut log, &opts).unwrap();
     assert_eq!(ended(&total), (1, 103, None));
 }
 
