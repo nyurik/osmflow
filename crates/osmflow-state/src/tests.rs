@@ -10,7 +10,7 @@ use std::{fs, io, thread};
 use MemberType::{Node, Relation, Way};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::osc::{Fetch, Replication};
+use osmflow::osc::{Fetch, OscError, Replication};
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
 use osmflow_testkit::scenario::{damage_nodes, diffs, new, old, short_way};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
@@ -818,6 +818,27 @@ fn a_state_open_elsewhere_is_in_use() {
     );
     drop(nodes);
     State::open(&state_files).unwrap();
+}
+
+#[test]
+fn an_until_past_the_latest_published_sequence_is_an_error_after_the_batches_before_it() {
+    let dir = TempDir::new().unwrap();
+    let (replication, _, mut log, mut state) = started_remote(dir.path());
+    let latest = replication.state().unwrap().sequence;
+    let err = state
+        .update(&replication, &mut log, &one_by_one(latest + 5))
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            UpdateError::State(StateStoreError::Osc(OscError::NotPublished { sequence, latest: l }))
+                if *sequence == latest + 1 && *l == latest
+        ),
+        "{err}"
+    );
+    // The published diffs were applied, one batch each, and the state is not left half done
+    assert_eq!(state.position().unwrap().sequence, latest);
+    assert!(!state.pending());
 }
 
 #[test]

@@ -111,7 +111,18 @@ There is no database to referee, so an update orders its writes to recover from 
    which keeps the cache from growing by about 100 MB a day for the planet. The last sequence's state file stays, as
    the next update checks the stream with it. A stream read from a local directory is never pruned: those are the
    user's own files. A remote stream downloads again anything missing, so recovery after a crash needs no cached
-   file; a failure to prune is a warning, not an error.
+   file, and so does a replay of older sequences, whose diffs the server sends again; a failure to prune is a
+   warning, not an error.
+
+A remote stream's cache directory holds `stream.url`, the server's base URL (`osmflow::osc::STREAM_FILE`), which
+`Replication` writes with the first file it caches. A directory that names another stream, as after an import with
+another replication URL, is refused with `OscError::CacheOfOtherStream`, which gives both URLs; a directory with cached
+files and no such file is taken as the stream's own and gets the file. A wrong URL, which fails before anything is
+cached, leaves no file behind. A local directory is never given one.
+
+`UpdateOpts::until` is not clamped to the stream: a sequence past the latest one the stream has published fails the
+batch that reaches it with `OscError::NotPublished` (`UpdateError::State`), after the batches before it were applied
+and kept, and the state is not left pending. Without `until`, an update goes to the stream's latest.
 
 The next update begins by finishing what was left. A node file behind `state.redb` (a crash between 5 and 6) takes
 the missing locations from the diffs of the last batch, which the stream must still serve. A journal (a crash or an
@@ -134,7 +145,9 @@ and the node locations leave those out. `moved_ways` and `moved_relations` are o
 relation is in `moved_relations` when a member node moved, or a member way changed, was deleted or moved, so a way
 whose tags alone changed counts, though its geometry did not.
 
-Only one process opens a state at a time: `redb` and the node file lock their files. Inside the process, `Reader` is
+Only one process opens a state at a time: `redb` and the node file lock their files, and an open state's files are
+`FilesError::InUse` to `State::open`, and to `StateBuilder::create` and `import` too, which check before they remove
+anything, so an import never replaces the files of a running follow. Inside the process, `Reader` is
 `Sync` and every lookup takes `&self`, so threads may share one, a sink's `apply` included. The `redb` reads of the
 reader inside `apply` take turns, as `redb` opens a table in a write transaction once; node location lookups do not.
 `Reader::ways_in`, `relations_in`, `tagged_nodes_in` and `relations_with` are specified surface for library users, who

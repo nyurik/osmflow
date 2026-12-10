@@ -157,8 +157,15 @@ impl State {
     /// already. A crash between the two commits leaves the node file behind: the next update brings it up from the
     /// cached diffs.
     ///
+    /// A remote stream's cache therefore holds only the last applied sequence's files after each committed batch,
+    /// and a replay of older sequences downloads their diffs from the server again. The cache directory's
+    /// [`STREAM_FILE`](osmflow::osc::STREAM_FILE) names its stream, and another stream's directory is refused.
+    ///
     /// # Errors
-    /// [`UpdateError::State`] if the stream is not the state's, a diff cannot be read, or the files fail;
+    /// [`UpdateError::State`] if the stream is not the state's, a diff cannot be read, or the files fail; a
+    /// [`UpdateOpts::until`] past the stream's latest published sequence is
+    /// [`OscError::NotPublished`](osmflow::osc::OscError::NotPublished) for the batch that reaches it; a cache
+    /// directory of another stream is [`OscError::CacheOfOtherStream`](osmflow::osc::OscError::CacheOfOtherStream);
     /// [`UpdateError::Sink`] if the sink fails, which is not kept.
     pub fn update<S: Sink>(
         &mut self,

@@ -17,7 +17,9 @@ pub struct UpdateOpts {
     /// The most diffs applied in one batch, 60 by default. Merged, they cost far less than one at a time, as an
     /// object changed in several is written once.
     pub max_diffs: u64,
-    /// The last sequence to apply, instead of the stream's latest.
+    /// The last sequence to apply, instead of the stream's latest. It is not clamped: a sequence the stream has not
+    /// published yet makes the batch that reaches it fail with [`OscError::NotPublished`](osmflow::osc::OscError::NotPublished),
+    /// after the batches before it were applied and kept. A state already at or past it applies nothing.
     pub until: Option<u64>,
     /// Asks to stop: checked before each batch, so the batch in progress is finished and the update returns with
     /// [`UpdateStats::stopped`] set. Never asks by default.
