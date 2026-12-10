@@ -88,7 +88,12 @@ impl State {
         if let Some(journal) = meta.journal.as_ref().map(|j| j.revision)
             && journal != meta.next
         {
-            return Err(FilesError::JournalRevision { journal, state }.into());
+            return Err(FilesError::JournalRevision {
+                journal,
+                state,
+                expected: meta.next,
+            }
+            .into());
         }
         Ok(Self {
             db,

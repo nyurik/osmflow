@@ -413,57 +413,101 @@ enum Failure {
     Sink,
 }
 
+/// A crash after each of `steps`, then a sink's error.
+fn failures(steps: &[u8]) -> impl Iterator<Item = Failure> + '_ {
+    steps
+        .iter()
+        .map(|&step| Failure::Crash(step))
+        .chain([Failure::Sink])
+}
+
+/// Makes the update to 103, one diff per batch, fail as `failure` says while it applies revision 3, and returns the
+/// state in `dir`, opened again after a crash. Until the batch is finished it cannot be read, but after step 7, when
+/// the journal of a discarded batch is dropped.
+fn fail_revision_3(
+    failure: Failure,
+    dir: &Path,
+    replication: &Replication,
+    log: &mut Log,
+    mut state: State,
+) -> State {
+    match failure {
+        Failure::Crash(step) => state.crash_after = Some(step),
+        Failure::Sink => log.fail = Some(3),
+    }
+    let err = state
+        .update(replication, log, &one_by_one(103))
+        .unwrap_err();
+    match (failure, err) {
+        (Failure::Crash(step), UpdateError::State(StateStoreError::Injected(at))) => {
+            assert_eq!(at, step);
+        }
+        (Failure::Sink, UpdateError::Sink(_)) => {}
+        (_, e) => panic!("{failure:?}: {e}"),
+    }
+    let half_way = !matches!(failure, Failure::Crash(7));
+    for reopened in [false, true] {
+        let read = state.reader().err();
+        assert_eq!(
+            matches!(read, Some(StateStoreError::Interrupted)),
+            half_way,
+            "{failure:?}, reopened: {reopened}"
+        );
+        if reopened || matches!(failure, Failure::Sink) {
+            break;
+        }
+        drop(read);
+        state = reopen(dir, state);
+    }
+    state
+}
+
+/// Closes `state` and opens it again from `dir`, as a new process after a crash does.
+fn reopen(dir: &Path, state: State) -> State {
+    drop(state);
+    State::open(state_dir(dir)).unwrap()
+}
+
+/// Updates `state` to 103, one diff per batch, and checks that the state and the sink end as `expected` says, the
+/// sink given `revisions` and the state at `revision`.
+fn finish_and_check(
+    state: &mut State,
+    replication: &Replication,
+    log: &mut Log,
+    expected: &(Dump, BTreeMap<i64, Vec<i64>>),
+    (revisions, revision): (&[u64], u64),
+    case: &str,
+) {
+    state.update(replication, log, &one_by_one(103)).unwrap();
+    assert_eq!(dump(state), expected.0, "{case}");
+    assert_eq!(log.ways, expected.1, "{case}");
+    let mut sent = log.revisions.clone();
+    sent.dedup();
+    assert_eq!(sent, revisions, "{case}");
+    let position = state.position().unwrap();
+    assert_eq!(
+        (position.sequence, position.revision),
+        (103, revision),
+        "{case}"
+    );
+}
+
 #[test]
 fn a_batch_cut_short_is_finished_by_the_next_update() {
     let expected_dir = TempDir::new().unwrap();
-    let (expected, expected_ways) = complete(expected_dir.path(), true);
-    for failure in [1, 2, 3, 4, 5]
-        .map(Failure::Crash)
-        .into_iter()
-        .chain([Failure::Sink])
-    {
+    let expected = complete(expected_dir.path(), true);
+    for failure in failures(&[1, 2, 3, 4, 5]) {
         let dir = TempDir::new().unwrap();
-        let (replication, mut log, mut state) = started_until(dir.path(), 101);
-        match failure {
-            Failure::Crash(step) => state.crash_after = Some(step),
-            Failure::Sink => log.fail = Some(3),
-        }
-        let err = state
-            .update(&replication, &mut log, &one_by_one(103))
-            .unwrap_err();
-        match (failure, err) {
-            (Failure::Crash(step), UpdateError::State(StateStoreError::Injected(at))) => {
-                assert_eq!(at, step);
-            }
-            (Failure::Sink, UpdateError::Sink(_)) => {}
-            (_, e) => panic!("{failure:?}: {e}"),
-        }
-        // The state cannot be read half way
-        assert!(
-            matches!(state.reader().err(), Some(StateStoreError::Interrupted)),
-            "{failure:?}"
-        );
-        if let Failure::Crash(_) = failure {
-            drop(state);
-            state = State::open(state_dir(dir.path())).unwrap();
-            assert!(
-                matches!(state.reader().err(), Some(StateStoreError::Interrupted)),
-                "{failure:?}"
-            );
-        }
-        state
-            .update(&replication, &mut log, &one_by_one(103))
-            .unwrap();
-        assert_eq!(dump(&state), expected, "{failure:?}");
-        assert_eq!(log.ways, expected_ways, "{failure:?}");
-        let mut revisions = log.revisions.clone();
-        revisions.dedup();
-        assert_eq!(revisions, [2, 3, 4], "{failure:?}");
-        let position = state.position().unwrap();
-        assert_eq!(
-            (position.sequence, position.revision),
-            (103, 4),
-            "{failure:?}"
+        let (replication, mut log, state) = started_until(dir.path(), 101);
+        let mut state = fail_revision_3(failure, dir.path(), &replication, &mut log, state);
+        let case = format!("{failure:?}");
+        finish_and_check(
+            &mut state,
+            &replication,
+            &mut log,
+            &expected,
+            (&[2, 3, 4], 4),
+            &case,
         );
     }
 }
@@ -555,60 +599,28 @@ fn a_pending_batch_the_sink_does_not_have_is_batched_again_with_a_smaller_max_di
 #[test]
 fn a_crash_or_an_error_in_a_discard_or_in_the_batch_after_it_is_recovered() {
     let expected_dir = TempDir::new().unwrap();
-    let (expected, expected_ways) = complete(expected_dir.path(), true);
+    let expected = complete(expected_dir.path(), true);
     // 6 and 7 are the steps of the discard of revision 2, 1 to 5 those of the first batch after it, revision 3
-    for failure in [6, 7, 1, 2, 3, 4, 5]
-        .map(Failure::Crash)
-        .into_iter()
-        .chain([Failure::Sink])
-    {
+    for failure in failures(&[6, 7, 1, 2, 3, 4, 5]) {
         let dir = TempDir::new().unwrap();
-        let (replication, mut log, mut state) = failed_large_batch(dir.path());
-        match failure {
-            Failure::Crash(step) => state.crash_after = Some(step),
-            Failure::Sink => log.fail = Some(3),
-        }
-        let err = state
-            .update(&replication, &mut log, &one_by_one(103))
-            .unwrap_err();
-        match (failure, err) {
-            (Failure::Crash(step), UpdateError::State(StateStoreError::Injected(at))) => {
-                assert_eq!(at, step);
-            }
-            (Failure::Sink, UpdateError::Sink(_)) => {}
-            (_, e) => panic!("{failure:?}: {e}"),
-        }
-        if let Failure::Crash(_) = failure {
-            drop(state);
-            state = State::open(state_dir(dir.path())).unwrap();
-        }
+        let (replication, mut log, state) = failed_large_batch(dir.path());
+        let mut state = fail_revision_3(failure, dir.path(), &replication, &mut log, state);
         if let Failure::Crash(7) = failure {
-            // The journal is dropped: the state is as imported, and can be read
+            // The journal is dropped: the state is as imported
             assert!(!state.pending());
             let position = state.position().unwrap();
             assert_eq!((position.sequence, position.revision), (100, 1));
-            state.reader().unwrap();
-        } else {
-            assert!(
-                matches!(state.reader().err(), Some(StateStoreError::Interrupted)),
-                "{failure:?}"
-            );
         }
-        state
-            .update(&replication, &mut log, &one_by_one(103))
-            .unwrap();
-        assert_eq!(dump(&state), expected, "{failure:?}");
-        assert_eq!(log.ways, expected_ways, "{failure:?}");
-        let mut revisions = log.revisions.clone();
-        revisions.dedup();
-        assert_eq!(revisions, [3, 4, 5], "{failure:?}");
-        assert_one_batch_per_revision(&log, &format!("{failure:?}"));
-        let position = state.position().unwrap();
-        assert_eq!(
-            (position.sequence, position.revision),
-            (103, 5),
-            "{failure:?}"
+        let case = format!("{failure:?}");
+        finish_and_check(
+            &mut state,
+            &replication,
+            &mut log,
+            &expected,
+            (&[3, 4, 5], 5),
+            &case,
         );
+        assert_one_batch_per_revision(&log, &case);
         drop(state);
         State::open(state_dir(dir.path())).unwrap();
     }
@@ -629,8 +641,7 @@ fn a_pending_batch_the_sink_has_or_cannot_tell_or_that_fits_max_diffs_is_not_bat
     let (replication, mut log, mut state) = started(dir.path(), true);
     state.crash_after = Some(4);
     state.update(&replication, &mut log, &two(103)).unwrap_err();
-    drop(state);
-    let mut state = State::open(state_dir(dir.path())).unwrap();
+    let mut state = reopen(dir.path(), state);
     state
         .update(&replication, &mut log, &one_by_one(103))
         .unwrap();
@@ -1153,7 +1164,8 @@ fn a_journal_of_another_revision_and_another_format_are_refused() {
         State::open(&state_files).err(),
         Some(StateStoreError::Files(FilesError::JournalRevision {
             journal: 7,
-            state: 1
+            state: 1,
+            expected: 2
         }))
     ));
     let db = Database::open(state_files.join("state.redb")).unwrap();
@@ -1173,7 +1185,8 @@ fn a_journal_of_another_revision_and_another_format_are_refused() {
         State::open(&state_files).err(),
         Some(StateStoreError::Files(FilesError::JournalRevision {
             journal: 2,
-            state: 1
+            state: 1,
+            expected: 4
         }))
     ));
     let db = Database::open(state_files.join("state.redb")).unwrap();

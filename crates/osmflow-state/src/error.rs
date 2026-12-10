@@ -108,13 +108,15 @@ pub enum FilesError {
     /// The journal of an unfinished batch is not of the revision the state gives its next batch: one more than its
     /// own, or more after discarded batches.
     #[error(
-        "the journal is of revision {journal}, which is not the next batch's after revision {state}"
+        "the journal is of revision {journal}, but the batch after revision {state} is {expected}"
     )]
     JournalRevision {
         /// The revision the journal is of.
         journal: u64,
         /// The state's revision.
         state: u64,
+        /// The revision the state gives its next batch.
+        expected: u64,
     },
 }
 
