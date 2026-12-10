@@ -375,12 +375,20 @@ pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Result<Head, 
     if i >= h.n_blocks || table_end > page.len() {
         return Err(Damaged);
     }
-    let pos = if i == 0 { table_end } else { entry(page, i - 1).1 };
+    let pos = if i == 0 {
+        table_end
+    } else {
+        entry(page, i - 1).1
+    };
     let kind = *page.get(pos).ok_or(Damaged)?;
     let (mask, mask_len) = match kind & 3 {
         MASK_FULL => (u64::MAX, 0),
         MASK_RUN => {
-            let [start, count] = *page.get(pos + 1..pos + 3).ok_or(Damaged)?.first_chunk().ok_or(Damaged)?;
+            let [start, count] = *page
+                .get(pos + 1..pos + 3)
+                .ok_or(Damaged)?
+                .first_chunk()
+                .ok_or(Damaged)?;
             let run = 1_u64.checked_shl(count.into()).ok_or(Damaged)? - 1;
             (run.checked_shl(start.into()).ok_or(Damaged)?, 2)
         }
@@ -394,7 +402,10 @@ pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Result<Head, 
     let dlat = read_varint(page, &mut pos)?;
     let dlon = read_varint(page, &mut pos)?;
     Ok(Head {
-        num: h.first_block.checked_add(u64::from(entry(page, i).0)).ok_or(Damaged)?,
+        num: h
+            .first_block
+            .checked_add(u64::from(entry(page, i).0))
+            .ok_or(Damaged)?,
         mask,
         mask_kind: kind & 3,
         codec: kind >> 2,

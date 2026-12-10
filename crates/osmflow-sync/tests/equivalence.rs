@@ -168,14 +168,22 @@ fn an_old_import_plus_diffs_equals_a_new_import() {
         Mirror::new(&url_new, p.join("b"))
             .import(p.join("new.pbf"), None, &opts)
             .unwrap();
-        let replication = stream(&p.join("diffs"), 101, &diffs().each_ref().map(Vec::as_slice));
+        let replication = stream(
+            &p.join("diffs"),
+            101,
+            &diffs().each_ref().map(Vec::as_slice),
+        );
         let expected = dump(&url_new);
         assert!(expected.len() > 5, "{expected:?}");
         for max_diffs in [1, 60] {
             mirror.import(p.join("old.pbf"), None, &opts).unwrap();
             assert_ne!(dump(&url), expected);
             mirror.update(&replication, &updates(max_diffs)).unwrap();
-            assert_eq!(dump(&url), expected, "{tables:?}, {max_diffs} diffs a batch");
+            assert_eq!(
+                dump(&url),
+                expected,
+                "{tables:?}, {max_diffs} diffs a batch"
+            );
         }
     }
 }
@@ -225,7 +233,11 @@ fn a_batch_the_database_committed_and_the_state_did_not_is_recovered() {
     Mirror::new(&url_new, p.join("b"))
         .import(p.join("new.pbf"), None, &opts)
         .unwrap();
-    let replication = stream(&p.join("diffs"), 101, &diffs().each_ref().map(Vec::as_slice));
+    let replication = stream(
+        &p.join("diffs"),
+        101,
+        &diffs().each_ref().map(Vec::as_slice),
+    );
 
     // The database commits revision 3, the second diff, and the state does not
     let mut sink = FailAfter {
@@ -281,7 +293,10 @@ fn a_batch_that_read_a_damaged_node_page_is_committed_by_neither() {
     mirror.import(p.join("o.pbf"), None, &opts).unwrap();
     let before = dump(&url);
     // The diff changes a way and no node, so only the sink reads the nodes
-    let diff = [(Do::Modify, way(10, &[1, 2, 3]).tag("highway", "path").ver(2))];
+    let diff = [(
+        Do::Modify,
+        way(10, &[1, 2, 3]).tag("highway", "path").ver(2),
+    )];
     let replication = stream(&p.join("diffs"), 101, &[&diff]);
     let cache = p.join("a/nodes.cache");
     let mut bytes = fs::read(&cache).unwrap();

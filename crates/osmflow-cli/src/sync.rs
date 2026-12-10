@@ -1,6 +1,5 @@
 //! `osmflow sync`: OpenStreetMap data in PostgreSQL, imported from a PBF file and kept current from replication.
 
-use std::fmt;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,6 +12,7 @@ use osmflow_sync::{
     UpdateOpts,
 };
 
+use crate::output::out;
 use crate::select::names;
 use crate::state::{Start, position, stream};
 
@@ -39,7 +39,7 @@ struct Place {
 /// Where diffs come from.
 #[derive(Debug, clap::Args)]
 struct Diffs {
-    /// Where to keep the downloaded diffs; `<dir>/replication` by default. A file there is never downloaded again.
+    /// Where to keep the downloaded diffs; `<dir>/replication` by default. A diff stays there until the batch it is in is applied, and is not downloaded again meanwhile.
     #[arg(long, value_name = "DIR")]
     cache: Option<PathBuf>,
     /// The most diffs applied in one transaction.
@@ -221,8 +221,8 @@ fn update(
     }
     .context("updating")?;
     out(format_args!(
-        "applied {} diffs in {} batches: {} rows, {} ways moved by their nodes; now at sequence {}",
-        s.diffs, s.batches, s.rows, s.moved_ways, s.sequence
+        "applied {} diffs in {} batches: {} objects changed, {} ways moved by their nodes; now at sequence {}",
+        s.diffs, s.batches, s.objects, s.moved_ways, s.sequence
     ))?;
     if let Some(reason) = s.stopped {
         out(format_args!("stopped: {}", why(reason)))?;
@@ -305,11 +305,6 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
         return Err(format!("`{text}` is not a time above zero"));
     }
     Ok(Duration::from_secs(total))
-}
-
-fn out(line: fmt::Arguments<'_>) -> Result<()> {
-    writeln!(io::stdout(), "{line}")?;
-    Ok(())
 }
 
 fn mirror(place: &Place) -> Mirror {

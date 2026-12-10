@@ -12,14 +12,14 @@ use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::{Fetch, Replication};
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
-use redb::{Database, TableDefinition};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
+use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
 use crate::meta::{Journal, write_journal};
 use crate::{
     Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
-    Reader, ReplicationStart, Sink, SinkError, State, StateBuilder, StateStoreError, Stop,
+    Reader, ReplicationStart, Sink, SinkCheckError, State, StateBuilder, StateStoreError, Stop,
     StopReason, UpdateError, UpdateOpts, UpdateStats, WayRecord,
 };
 
@@ -177,7 +177,10 @@ impl Sink for Log {
             ],
             moved_ways: batch.moved_ways.to_vec(),
             moved_relations: batch.moved_relations.to_vec(),
-            locations: batch.reader.locations(&(1..=9).collect::<Vec<_>>()).unwrap(),
+            locations: batch
+                .reader
+                .locations(&(1..=9).collect::<Vec<_>>())
+                .unwrap(),
             ways: batch.reader.ways(&(10..=13).collect::<Vec<_>>()).unwrap(),
         });
         self.applied = Some(Applied {
@@ -591,7 +594,12 @@ fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
     let files = |sequences: &[u64]| -> Vec<String> {
         let mut files: Vec<_> = sequences
             .iter()
-            .flat_map(|s| [format!("000/000/{s}.osc.gz"), format!("000/000/{s}.state.txt")])
+            .flat_map(|s| {
+                [
+                    format!("000/000/{s}.osc.gz"),
+                    format!("000/000/{s}.state.txt"),
+                ]
+            })
             .chain(["state.txt".to_owned()])
             .collect();
         files.sort();
@@ -722,7 +730,10 @@ fn an_empty_state_is_filled_by_creations_from_a_stream() {
     );
     let r = state.reader().unwrap();
     assert_eq!(r.ways(&[5]).unwrap()[0].nodes, [1, 2]);
-    assert_eq!(r.location(2).unwrap(), Some(Location::new(21_000_000, 21_000_000)));
+    assert_eq!(
+        r.location(2).unwrap(),
+        Some(Location::new(21_000_000, 21_000_000))
+    );
     assert_eq!(r.tagged_nodes(&[1, 2]).unwrap().len(), 1);
     assert_eq!(r.relations_with(&[(Way, 5)]).unwrap()[0].relation, 9);
 }
@@ -1002,7 +1013,10 @@ fn a_batch_that_read_a_damaged_page_is_committed_by_neither_side() {
     ];
     import(dir.path(), &objects, true);
     // The diff moves no node, so the state itself reads none: only the sink meets the damage
-    let diff = [(Do::Modify, way(10, &[1, 2, 3]).tag("highway", "path").ver(2))];
+    let diff = [(
+        Do::Modify,
+        way(10, &[1, 2, 3]).tag("highway", "path").ver(2),
+    )];
     let replication = stream(&dir.path().join("diffs"), 101, &[&diff]);
     // Past the page's header and block table: the block's mask and numbers become overlong
     let cache = state_dir(dir.path()).join("nodes.cache");
@@ -1032,11 +1046,11 @@ fn a_batch_that_read_a_damaged_page_is_committed_by_neither_side() {
 }
 
 /// What a sink that says it is at `applied` makes of the next update.
-fn update_with(dir: &Path, applied: impl FnOnce(i64) -> Option<Applied>) -> SinkError {
+fn update_with(dir: &Path, applied: impl FnOnce(i64) -> Option<Applied>) -> SinkCheckError {
     let (replication, mut log, mut state) = started(dir, true);
     log.applied = applied(state.position().unwrap().id);
     match state.update(&replication, &mut log, &one_by_one(103)) {
-        Err(UpdateError::Mismatch(e)) => e,
+        Err(UpdateError::SinkCheck(e)) => e,
         other => panic!("{:?}", other.map(|s| s.batches)),
     }
 }
@@ -1050,14 +1064,17 @@ fn a_sink_of_another_state_or_out_of_step_is_refused() {
             revision: 1,
         })
     });
-    assert!(matches!(other, SinkError::OfOtherState { .. }), "{other}");
+    assert!(
+        matches!(other, SinkCheckError::OfOtherState { .. }),
+        "{other}"
+    );
     let ahead = update_with(&dir.path().join("b"), |id| {
         Some(Applied { id, revision: 5 })
     });
     assert!(
         matches!(
             ahead,
-            SinkError::OutOfStep {
+            SinkCheckError::OutOfStep {
                 sink: 5,
                 state: 1,
                 journal: None
@@ -1082,7 +1099,7 @@ fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() 
     assert!(
         matches!(
             err,
-            UpdateError::Mismatch(SinkError::OutOfStep {
+            UpdateError::SinkCheck(SinkCheckError::OutOfStep {
                 sink: 1,
                 state: 3,
                 journal: None

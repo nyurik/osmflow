@@ -1,7 +1,6 @@
 //! `osmflow state`: a complete current copy of OpenStreetMap's topology in a directory, imported from a PBF file.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -10,6 +9,7 @@ use osmflow::{PbfReader, Timestamp};
 use osmflow_state::{ImportOpts, Position, State, StateBuilder};
 
 use crate::input::fetch;
+use crate::output::out;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -89,27 +89,24 @@ pub fn run(args: &Args) -> Result<()> {
             let stream = start.stream(pbf, dir)?;
             let s = StateBuilder::import(dir, pbf, stream.as_ref(), &opts)
                 .with_context(|| format!("importing {}", pbf.display()))?;
-            writeln!(
-                io::stdout(),
+            out(format_args!(
                 "imported {} nodes: {} tagged, {} ways, {} relations",
-                s.nodes,
-                s.tagged_nodes,
-                s.ways,
-                s.relations
-            )?;
+                s.nodes, s.tagged_nodes, s.ways, s.relations
+            ))?;
         }
         Command::Status { dir } => {
             let state = State::open(dir).with_context(|| format!("opening {}", dir.display()))?;
             let at = state.position()?;
-            let mut o = io::stdout().lock();
-            writeln!(
-                o,
+            out(format_args!(
                 "position  {}",
                 position(at.revision, at.sequence, at.timestamp, at.url.as_deref())
-            )?;
-            writeln!(o, "identity  {}", at.id)?;
-            writeln!(o, "tags      {}", if state.tags() { "on" } else { "off" })?;
-            writeln!(o, "batch     {}", pending(&state, &at))?;
+            ))?;
+            out(format_args!("identity  {}", at.id))?;
+            out(format_args!(
+                "tags      {}",
+                if state.tags() { "on" } else { "off" }
+            ))?;
+            out(format_args!("batch     {}", pending(&state, &at)))?;
         }
     }
     Ok(())

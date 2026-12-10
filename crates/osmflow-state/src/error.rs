@@ -201,9 +201,10 @@ pub enum StreamError {
     },
 }
 
-/// A sink that does not fit the state it is given batches of, from [`State::update`](crate::State::update).
+/// Why a sink does not fit the state it is given batches of, from [`State::update`](crate::State::update): not that it
+/// failed, which is [`UpdateError::Sink`].
 #[derive(Debug, thiserror::Error)]
-pub enum SinkError {
+pub enum SinkCheckError {
     /// The sink was filled by another state.
     #[error("the sink follows the state {sink}, not this one, {state}")]
     OfOtherState {
@@ -214,8 +215,8 @@ pub enum SinkError {
     },
     /// The sink is at a revision the next batch does not follow.
     #[error(
-        "the sink is at revision {sink}, but the state is at {state} and its unfinished batch is {journal:?}; the sink \
-         is out of step"
+        "the sink is at revision {sink}, but the state is at {state}{}; the sink is out of step",
+        unfinished(*.journal)
     )]
     OutOfStep {
         /// The revision the sink has.
@@ -225,6 +226,11 @@ pub enum SinkError {
         /// The revision of the batch a crash left unfinished, if one is.
         journal: Option<u64>,
     },
+}
+
+/// How a message names the batch a crash left unfinished, if one is.
+fn unfinished(journal: Option<u64>) -> String {
+    journal.map_or_else(String::new, |j| format!(" and its unfinished batch is {j}"))
 }
 
 /// How the messages name a stream.
@@ -249,9 +255,10 @@ pub enum UpdateError<E: Error + 'static> {
     /// Reading the stream or the state, or writing the state, failed.
     #[error(transparent)]
     State(#[from] StateStoreError),
-    /// The sink is another state's, or out of step with this one. Import again, or the sink.
+    /// The sink is another state's, or out of step with this one: it did not fail, it does not fit. Import again, or the
+    /// sink.
     #[error(transparent)]
-    Mismatch(#[from] SinkError),
+    SinkCheck(#[from] SinkCheckError),
     /// The sink failed. The batch is not kept: the next update runs it again.
     #[error("the sink failed: {0}")]
     Sink(#[source] E),

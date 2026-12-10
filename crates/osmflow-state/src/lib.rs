@@ -26,7 +26,7 @@ pub use osmflow;
 
 pub use crate::builder::{ImportOpts, ImportStats, StateBuilder};
 pub use crate::error::{
-    DamageError, FilesError, SinkError, StateStoreError, StreamError, UpdateError,
+    DamageError, FilesError, SinkCheckError, StateStoreError, StreamError, UpdateError,
 };
 pub use crate::follow::FollowOpts;
 pub use crate::meta::Position;

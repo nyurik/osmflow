@@ -49,7 +49,7 @@ impl Sink for PgSink {
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), SyncError> {
         let t = Instant::now();
         let rev = i32::try_from(batch.revision)
-            .map_err(|_| SyncError::schema("the database's revisions are used up"))?;
+            .map_err(|_| SyncError::RevisionsUsedUp(batch.revision))?;
         let plan = plan(batch, self.tables, rev)?;
         let planned = t.elapsed();
         write(&mut self.client, batch, &plan, self.tables, rev)?;

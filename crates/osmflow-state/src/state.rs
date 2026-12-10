@@ -20,8 +20,8 @@ use crate::update::{
 };
 use crate::write::write_batch;
 use crate::{
-    Applied, Batch, FilesError, FollowOpts, Reader, Sink, SinkError, StateStoreError, UpdateError,
-    UpdateOpts, UpdateStats,
+    Applied, Batch, FilesError, FollowOpts, Reader, Sink, SinkCheckError, StateStoreError,
+    UpdateError, UpdateOpts, UpdateStats,
 };
 
 /// A complete current copy of OpenStreetMap's topology, in a directory of two files: `nodes.cache`, every node's
@@ -198,7 +198,7 @@ impl State {
             info!(
                 revision = at.revision,
                 sequences = format!("{next}..={last}"),
-                changes = batch.rows,
+                changes = batch.objects,
                 moved_ways = batch.moved_ways,
                 moved_relations = batch.moved_relations,
                 secs = t.elapsed().as_secs_f32(),
@@ -360,7 +360,7 @@ impl State {
         Ok(UpdateStats {
             batches: 1,
             diffs: last + 1 - first,
-            rows: changes.len() as u64,
+            objects: changes.len() as u64,
             moved_ways: written.moved_ways.len() as u64,
             moved_relations: written.moved_relations.len() as u64,
             sequence: last.cast_signed(),
@@ -396,12 +396,12 @@ fn sink_has_batch(
     id: i64,
     revision: u64,
     journal: Option<u64>,
-) -> Result<bool, SinkError> {
+) -> Result<bool, SinkCheckError> {
     let Some(applied) = applied else {
         return Ok(false);
     };
     if applied.id != id {
-        return Err(SinkError::OfOtherState {
+        return Err(SinkCheckError::OfOtherState {
             sink: applied.id,
             state: id,
         });
@@ -409,7 +409,7 @@ fn sink_has_batch(
     match journal {
         Some(j) if applied.revision == j => Ok(true),
         _ if applied.revision == revision => Ok(false),
-        _ => Err(SinkError::OutOfStep {
+        _ => Err(SinkCheckError::OutOfStep {
             sink: applied.revision,
             state: revision,
             journal,

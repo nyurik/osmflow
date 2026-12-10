@@ -1535,8 +1535,8 @@ impl Drop for PagedLoader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use crate::nodes::codec::{MASK_RUN, u16_at};
+    use std::collections::BTreeMap;
     use std::fs;
 
     use rand::rngs::StdRng;

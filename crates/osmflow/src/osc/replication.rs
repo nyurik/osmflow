@@ -170,9 +170,10 @@ pub struct Diff {
 ///
 /// From a server, every file is downloaded once into the cache, checked (a state file must parse and name its
 /// sequence, a diff must be complete gzip), written to a temporary file and renamed into place, so the cache only
-/// ever holds whole files and is never downloaded again. Only the latest state, `state.txt`, is fetched anew each time
-/// [`state`](Self::state) is called. Nothing past the server's latest state is downloaded, even if it exists. A cache
-/// can later be read as a local directory. A clone reads the same stream, sharing its cache and latest state.
+/// ever holds whole files, and a cached file is not downloaded again unless [`prune_before`](Self::prune_before)
+/// deleted it. Only the latest state, `state.txt`, is fetched anew each time [`state`](Self::state) is called. Nothing
+/// past the server's latest state is downloaded, even if it exists. A cache can later be read as a local directory. A
+/// clone reads the same stream, sharing its cache and latest state.
 #[derive(Clone)]
 pub struct Replication {
     source: Arc<Source>,

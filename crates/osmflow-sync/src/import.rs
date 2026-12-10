@@ -117,7 +117,7 @@ pub(crate) fn import(
             builder.finish().map_err(SyncError::from),
             tables
                 .join()
-                .unwrap_or_else(|_| Err(SyncError::schema("finishing the tables panicked"))),
+                .unwrap_or_else(|_| Err(SyncError::Panicked("finishing the tables"))),
         )
     });
     built?;
@@ -290,7 +290,7 @@ fn finish_tables(url: &str, layout: TableLayout) -> Result<(), SyncError> {
         });
         tables.into_iter().try_for_each(|t| {
             t.join()
-                .unwrap_or_else(|_| Err(SyncError::schema("finishing a table panicked")))
+                .unwrap_or_else(|_| Err(SyncError::Panicked("finishing a table")))
         })
     })
 }

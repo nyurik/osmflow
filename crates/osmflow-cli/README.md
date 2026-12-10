@@ -277,8 +277,8 @@ state     revision 13, sequence 4966 at 2026-11-08T21:21:00Z of https://download
   the header's, or that: a later one, which would skip changes, is an error, and an earlier one a warning.
   `--connections` sets how many database connections copy the rows at once: half the cores, up to 8, by default.
 - **`update`** checks that the stream is the database's, downloads the diffs into `--cache`, `<dir>/replication` by
-  default, where a diff is never downloaded again, and applies up to `--max-diffs` of them (60 by default) per transaction, deleting the cached diffs of earlier
-  sequences after each. A stream given as a directory is read where it is, and never deleted from. If a crash left a
+  default, and applies up to `--max-diffs` of them (60 by default) per transaction. A diff is downloaded once, and
+  each batch, once applied, deletes the cached diffs of earlier sequences, so the cache keeps the last one. A stream given as a directory is read where it is, and never deleted from. If a crash left a
   batch half done, it finishes it first. With `--follow` it then
   waits (`--wait`, `60s` by default) for newer diffs and applies them, until stopped. `--max-runtime` (`90s`,
   `20m`, `2h` or `1h30m`) and the first Ctrl+C, SIGTERM or SIGHUP stop it before the next batch, after finishing the

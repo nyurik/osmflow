@@ -308,7 +308,7 @@ impl Writers {
         for t in self.threads {
             let r = t
                 .join()
-                .unwrap_or_else(|_| Err(SyncError::schema("a COPY thread panicked")));
+                .unwrap_or_else(|_| Err(SyncError::Panicked("a COPY thread")));
             result = result.and(r);
         }
         result

@@ -42,7 +42,7 @@ pub struct UpdateStats {
     /// Diffs read.
     pub diffs: u64,
     /// Objects changed: those of the merged diffs, nodes, ways and relations, deleted ones too.
-    pub rows: u64,
+    pub objects: u64,
     /// Ways whose geometry changed only because their nodes did.
     pub moved_ways: u64,
     /// Relations that changed only because a member node moved, or a member way changed or moved.
@@ -57,10 +57,10 @@ pub struct UpdateStats {
 
 impl UpdateStats {
     /// Adds the batches of `later`, an update that followed this one, and takes its sequence and stop.
-    pub fn add(&mut self, later: &Self) {
+    pub(crate) fn add(&mut self, later: &Self) {
         self.batches += later.batches;
         self.diffs += later.diffs;
-        self.rows += later.rows;
+        self.objects += later.objects;
         self.moved_ways += later.moved_ways;
         self.moved_relations += later.moved_relations;
         self.sequence = later.sequence;
