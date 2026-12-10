@@ -778,6 +778,22 @@ fn the_reader_inside_apply_is_safe_from_several_threads() {
     assert!(results.iter().flatten().all(|&ok| ok));
 }
 
+#[test]
+fn a_state_holds_its_node_file_locked_until_it_is_dropped() {
+    let dir = TempDir::new().unwrap();
+    let state_files = state_dir(dir.path());
+    let (_, _, state) = started(dir.path(), true);
+    let locked = || {
+        let file = fs::File::open(state_files.join("nodes.cache")).unwrap();
+        matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    };
+    assert!(locked());
+    drop(state);
+    assert!(!locked());
+    // and `state.redb` is free for another database
+    Database::open(state_files.join("state.redb")).unwrap();
+}
+
 fn meta_table() -> TableDefinition<'static, &'static str, &'static [u8]> {
     TableDefinition::new("meta")
 }
@@ -787,9 +803,12 @@ fn files_that_do_not_agree_on_the_revision_are_refused() {
     let dir = TempDir::new().unwrap();
     let state_files = state_dir(dir.path());
     let nodes = state_files.join("nodes.cache");
-    let (replication, mut log, mut state) = started(dir.path(), true);
+    let (replication, mut log, state) = started(dir.path(), true);
     let at_import = dir.path().join("nodes-at-import.cache");
+    // The open state locks its files, and Windows refuses to read a locked file through another handle
+    drop(state);
     fs::copy(&nodes, &at_import).unwrap();
+    let mut state = State::open(&state_files).unwrap();
     state
         .update(&replication, &mut log, &one_by_one(102))
         .unwrap();
