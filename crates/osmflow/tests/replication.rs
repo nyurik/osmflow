@@ -12,8 +12,8 @@ use std::{fs, mem, thread};
 
 use osmflow::Timestamp;
 use osmflow::osc::{
-    Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, ServerStates, State, StateError,
-    StateSource as _, locate, path_sequence, sequence_path,
+    Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, STREAM_FILE, ServerStates,
+    State, StateError, StateSource as _, locate, path_sequence, sequence_path,
 };
 use osmflow_testkit::{gzip, state_text, write_files};
 
@@ -411,6 +411,61 @@ fn a_server_without_state_is_not_a_stream() {
 }
 
 #[test]
+fn a_cache_directory_names_its_stream() {
+    let cache = temp_dir("replication-stream-file");
+    let files = stream(5, 1..=5, 1);
+    // A wrong URL leaves no trace in the directory.
+    let repl = Replication::remote(BASE, &cache, Mock::new(&[]));
+    assert!(matches!(repl.state(), Err(OscError::NoStream { .. })));
+    assert_eq!(files_in(&cache), Vec::<String>::new());
+
+    // The first download names the stream, without the trailing slash.
+    let repl = Replication::remote(&format!("{BASE}/"), &cache, Mock::new(&files));
+    check(&repl.diff(3).unwrap(), 3, 1);
+    assert_eq!(fs::read_to_string(cache.join(STREAM_FILE)).unwrap(), BASE);
+
+    // Another stream is refused, by every read, with both URLs; the cache is left as it was.
+    let before = files_in(&cache);
+    let other = Replication::remote("http://other.test/minute", &cache, Mock::new(&files));
+    for error in [
+        other.state().unwrap_err(),
+        other.diff(3).unwrap_err(),
+        other.diff_file(4).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, OscError::CacheOfOtherStream { cached, requested, .. }
+                if cached == BASE && requested == "http://other.test/minute"),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(BASE) && text.contains("http://other.test/minute"),
+            "{text}"
+        );
+    }
+    assert_eq!(files_in(&cache), before);
+
+    // The same stream continues, and a local source never reads the file.
+    check(&repl.diff(4).unwrap(), 4, 1);
+    assert_eq!(Replication::local(&cache).diff(3).unwrap().state, state(3));
+}
+
+#[test]
+fn a_cache_from_before_the_stream_file_is_adopted() {
+    let cache = temp_dir("replication-adopt");
+    let files = stream(5, 1..=5, 1);
+    write_files(&cache, &files);
+    assert!(!cache.join(STREAM_FILE).exists());
+    // Cached files are read without a download, and the directory takes the stream's name on the first write.
+    let mock = Mock::new(&files);
+    let repl = Replication::remote(BASE, &cache, mock.clone());
+    check(&repl.diff(3).unwrap(), 3, 1);
+    assert!(!cache.join(STREAM_FILE).exists());
+    assert_eq!(sequences(repl.diffs(3..).unwrap()), [3, 4, 5]);
+    assert_eq!(fs::read_to_string(cache.join(STREAM_FILE)).unwrap(), BASE);
+}
+
+#[test]
 fn remote_stream_is_cached() {
     let cache = temp_dir("replication-remote");
     // The server has sequence 6, but its latest state is 5.
@@ -447,6 +502,7 @@ fn remote_stream_is_cached() {
 
     // The cache holds whole files only, and reads as a local stream.
     let mut cached: Vec<String> = expected.clone();
+    cached.push(STREAM_FILE.to_owned());
     cached.sort();
     assert_eq!(files_in(&cache), cached);
     for (path, data) in &files {
@@ -770,7 +826,7 @@ fn pruning_deletes_cached_files_before_a_sequence_and_never_a_local_stream() {
         [1998, 1999, 2000, 2001, 2002]
     );
     let before = files_in(&cache);
-    assert_eq!(before.len(), 11, "{before:?}");
+    assert_eq!(before.len(), 12, "{before:?}");
 
     // A local stream over the same files is the user's own: nothing is deleted
     assert_eq!(Replication::local(&cache).prune_before(2001).unwrap(), 0);
@@ -786,6 +842,7 @@ fn pruning_deletes_cached_files_before_a_sequence_and_never_a_local_stream() {
             "000/002/002.osc.gz",
             "000/002/002.state.txt",
             "state.txt",
+            "stream.url",
         ]
     );
     assert!(!cache.join("000/001").exists());

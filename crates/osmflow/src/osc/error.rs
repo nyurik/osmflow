@@ -67,6 +67,20 @@ pub enum OscError {
         /// The latest diff the stream's state lists.
         latest: u64,
     },
+    /// A cache directory belongs to another stream: its [`STREAM_FILE`](crate::osc::STREAM_FILE) names that stream's
+    /// base URL, not the one asked for. Use another directory, or delete this one.
+    #[error(
+        "the cache directory {} holds the diffs of {cached}, not of {requested}",
+        dir.display()
+    )]
+    CacheOfOtherStream {
+        /// The cache directory.
+        dir: PathBuf,
+        /// The base URL the directory's file names.
+        cached: String,
+        /// The base URL asked for.
+        requested: String,
+    },
     /// The thread decoding diffs ahead ended without a result, as when it panicked.
     #[error("the thread reading diffs ahead stopped unexpectedly")]
     ReadAhead,

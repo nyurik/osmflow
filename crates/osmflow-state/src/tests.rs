@@ -530,7 +530,7 @@ fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
                     format!("000/000/{s}.state.txt"),
                 ]
             })
-            .chain(["state.txt".to_owned()])
+            .chain(["state.txt".to_owned(), "stream.url".to_owned()])
             .collect();
         files.sort();
         files
