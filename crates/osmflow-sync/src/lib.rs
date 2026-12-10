@@ -3,33 +3,26 @@
 mod copy;
 mod db;
 mod error;
-mod files;
-mod follow;
 mod import;
-mod index;
-mod rebuild;
+mod sink;
 mod tls;
-mod update;
 
 use std::path::{Path, PathBuf};
 use std::{fmt, thread};
 
-use osmflow::nodes::PagedStore;
-use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
-pub use osmflow_state::{FollowOpts, Stop, StopReason, UpdateOpts, UpdateStats};
+pub use osmflow_state::{FollowOpts, Position, Stop, StopReason, UpdateOpts, UpdateStats};
 #[cfg(feature = "signals")]
 pub use osmflow_state::{Signal, SignalError, SignalGuard};
-use postgres::Client;
+use osmflow_state::{State, StateStoreError};
 
 pub use crate::db::{DbState, NodeIds, TableLayout};
 pub use crate::error::SyncError;
-pub use crate::follow::FollowError;
 pub use crate::import::{ImportOpts, ImportStats};
-pub use crate::rebuild::{Rebuild, RebuildStats};
+pub use crate::sink::PgSink;
 pub use crate::tls::TlsError;
 
-/// A database kept current from replication, and the directory of its node file and reverse index.
+/// A database kept current from replication, and the directory of the state it follows.
 #[derive(Clone)]
 pub struct Mirror {
     url: String,
@@ -45,31 +38,20 @@ impl fmt::Debug for Mirror {
     }
 }
 
-/// The revision and identity of the node file or the reverse index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileStamp {
-    /// The identity of the database the file was made for, which must be the database's; none for a node file whose
-    /// rebuild was cut short.
-    pub id: Option<i64>,
-    /// The database revision the file is up to.
-    pub rev: i64,
-}
-
-/// Where the database and its files are.
+/// Where the database and the state are.
 #[derive(Debug)]
 pub struct Status {
     /// The database's position.
     pub db: DbState,
-    /// The node file's stamp, or why it could not be read.
-    pub nodes: Result<FileStamp, SyncError>,
-    /// The reverse index's stamp, or why it could not be read.
-    pub index: Result<FileStamp, SyncError>,
+    /// The state's position, or why it could not be read: the state directory is missing or damaged, or another
+    /// process has it open.
+    pub state: Result<Position, StateStoreError>,
 }
 
 impl Mirror {
-    /// A mirror in the database at `url` (`postgresql://user@host/db`, or `host=… user=…`), with its files in `dir`.
-    /// Connections use TLS as its `sslmode` and `sslrootcert` ask, as the [connections](crate#connections) section
-    /// says.
+    /// A mirror in the database at `url` (`postgresql://user@host/db`, or `host=… user=… dbname=…`), following the
+    /// state in `dir`. Connections use TLS as its `sslmode` and `sslrootcert` ask, as the
+    /// [connections](crate#connections) section says.
     pub fn new(url: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
         Self {
             url: url.into(),
@@ -77,8 +59,8 @@ impl Mirror {
         }
     }
 
-    /// Creates the `osm` schema from a PBF file, which must be sorted by type and ID as published files are, and makes
-    /// the node file and the reverse index in the directory, replacing any there.
+    /// Creates the `osm` schema from a PBF file, which must be sorted by type and ID as published files are, and the
+    /// state in the directory, replacing any there, in one pass over the file.
     ///
     /// The file's replication sequence is the one [`ImportOpts::sequence`] or its header gives. `replication`, the
     /// stream [`ImportOpts::replication_url`] or the header names, finds it from the file's timestamp when neither
@@ -93,36 +75,35 @@ impl Mirror {
         import::import(self, pbf.as_ref(), replication, opts)
     }
 
-    /// [`open`](Self::open), then [`OpenMirror::update`]: the diffs of `replication` after the database's sequence.
+    /// Applies the diffs of `replication` after the state's sequence to the state and the database, up to the
+    /// stream's latest or [`UpdateOpts::until`], or until [`UpdateOpts::stop`] asks to stop: the state's
+    /// [`update`](State::update) with this database as its sink. A state or a database that does not belong to the
+    /// other, or a stream that is not theirs, is an error; the fix is an import again.
     pub fn update(
         &self,
         replication: &Replication,
         opts: &UpdateOpts,
     ) -> Result<UpdateStats, SyncError> {
-        self.open()?.update(replication, opts)
+        let mut sink = self.sink()?;
+        Ok(State::open(&self.dir)?.update(replication, &mut sink, opts)?)
     }
 
-    /// Connects to the database and opens the reverse index, checked against the database and brought up to it if a
-    /// crash left it behind: an error if it is missing, or of another database or ahead of it, which
-    /// [`rebuild`](Self::rebuild) fixes. The node file is opened by the first update, and stays open with the index
-    /// until the mirror is dropped; only one process can have either open at a time.
-    pub fn open(&self) -> Result<OpenMirror, SyncError> {
-        let mut client = db::connect(&self.url)?;
-        let state = DbState::read(&mut client)?;
-        let mut open = OpenMirror {
-            mirror: self.clone(),
-            client,
-            index: index::ReverseIndex::open(&self.index_path())?,
-            store: None,
-            temp_tables: false,
-        };
-        open.sync_index(&state)?;
-        Ok(open)
+    /// Applies the diffs one batch at a time and keeps doing it as the stream grows, as [`update`](Self::update)
+    /// does for each batch: the state's [`follow`](State::follow).
+    pub fn follow(
+        &self,
+        replication: &Replication,
+        opts: &FollowOpts,
+    ) -> Result<UpdateStats, SyncError> {
+        let mut sink = self.sink()?;
+        Ok(State::open(&self.dir)?.follow(replication, &mut sink, opts)?)
     }
 
-    /// Makes the node file and the reverse index again, up to the database's revision. The database is only read.
-    pub fn rebuild(&self, from: &Rebuild<'_>) -> Result<RebuildStats, SyncError> {
-        rebuild::rebuild(self, from)
+    /// Connects to the database and returns it as a [`Sink`](osmflow_state::Sink), for a state's
+    /// [`update`](State::update) of your own, such as one that gives the batches to something else too. An error if
+    /// the database has no finished `osm` schema of this format.
+    pub fn sink(&self) -> Result<PgSink, SyncError> {
+        PgSink::connect(&self.url)
     }
 
     /// The database's position in its replication stream.
@@ -130,74 +111,11 @@ impl Mirror {
         DbState::read(&mut db::connect(&self.url)?)
     }
 
-    /// The database's position, and its files' stamps.
+    /// The database's position, and the state's.
     pub fn status(&self) -> Result<Status, SyncError> {
         let db = self.state()?;
-        let nodes = PagedStore::open_read_only(self.node_path())
-            .map(|s| FileStamp {
-                id: files::node_file_id(&s),
-                rev: s.stamp().cast_signed(),
-            })
-            .map_err(SyncError::from);
-        let index = index::ReverseIndex::open(&self.index_path())
-            .and_then(|i| i.stamp())
-            .map(|(id, rev)| FileStamp { id: Some(id), rev });
-        Ok(Status { db, nodes, index })
-    }
-
-    /// The node file.
-    #[must_use]
-    pub fn node_path(&self) -> PathBuf {
-        self.dir.join("nodes.cache")
-    }
-
-    /// The reverse index.
-    #[must_use]
-    pub fn index_path(&self) -> PathBuf {
-        self.dir.join("ways.redb")
-    }
-}
-
-/// A [`Mirror`] open for updates and lookups, from [`Mirror::open`]: its database connection, its reverse index, and
-/// after the first update its node file. An update borrows it mutably and a lookup shares it, so no lookup runs while
-/// a batch writes.
-pub struct OpenMirror {
-    mirror: Mirror,
-    client: Client,
-    index: index::ReverseIndex,
-    /// Taken out during an update, and put back when it succeeds.
-    store: Option<PagedStore>,
-    /// Whether the connection has the temporary tables a batch copies its rows into.
-    temp_tables: bool,
-}
-
-/// A way through a node, from the reverse index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeWay {
-    /// The node's ID.
-    pub node: i64,
-    /// The way's ID.
-    pub way: i64,
-}
-
-impl OpenMirror {
-    /// The ways through `nodes`, which may be in any order and repeat, sorted by node and way: the lookup an update
-    /// makes to find the ways a moved node changes. Negative node IDs, which only editors' files have, find none.
-    ///
-    /// The index lists every way through a node, but may list a way that no longer has it, after a crash between the
-    /// database's commit and the index's: check the ways against their node lists in `osm.ways`. After an update
-    /// fails, it may also miss ways until the next update succeeds.
-    pub fn ways_through(&self, nodes: &[i64]) -> Result<Vec<NodeWay>, SyncError> {
-        let nodes = nodes.iter().filter_map(|&n| u64::try_from(n).ok());
-        Ok(self
-            .index
-            .ways_of(nodes)?
-            .into_iter()
-            .map(|(node, way)| NodeWay {
-                node: node.cast_signed(),
-                way: way.cast_signed(),
-            })
-            .collect())
+        let state = State::open(&self.dir).and_then(|s| s.position());
+        Ok(Status { db, state })
     }
 }
 

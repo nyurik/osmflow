@@ -6,8 +6,6 @@ use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use osmflow::Timestamp;
-use osmflow::osc::Replication;
-use osmflow_state::check_stream;
 use osmflow_state::ids::unpack_ids;
 use postgres::types::{FromSql, Type};
 use postgres::{CopyInWriter, GenericClient};
@@ -17,14 +15,15 @@ use crate::copy::{HEADER, Rows, TRAILER};
 pub(crate) use crate::tls::connect;
 
 /// The format of the `osm` schema this crate reads and writes.
-pub(crate) const SCHEMA_VERSION: i32 = 3;
+pub(crate) const SCHEMA_VERSION: i32 = 4;
 
 /// Where the database is in its replication stream, from `osm.state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbState {
-    /// A random number made by the import, which the node file and the reverse index carry too.
+    /// The identity of the state the database follows, made by its import: the state's [`osmflow_state::Batch::id`], which the
+    /// state refuses a database without.
     pub id: i64,
-    /// The last revision: 1 after the import, one more after each update batch.
+    /// The last revision of the state applied: 1 after the import, one more after each update batch.
     pub rev: i64,
     /// The replication stream's base URL, if known.
     pub url: Option<String>,
@@ -174,7 +173,7 @@ impl DbState {
             .query_one("SELECT to_regclass('osm.state') IS NOT NULL", &[])?
             .get(0);
         if !exists {
-            return Err(SyncError::state(
+            return Err(SyncError::schema(
                 "the database has no osm schema: import a PBF file first",
             ));
         }
@@ -184,10 +183,10 @@ impl DbState {
                  FROM osm.state",
                 &[],
             )?
-            .ok_or_else(|| SyncError::state("the import did not finish: run it again, replacing the osm schema"))?;
+            .ok_or_else(|| SyncError::schema("the import did not finish: run it again, replacing the osm schema"))?;
         let version: i32 = row.get(1);
         if version != SCHEMA_VERSION {
-            return Err(SyncError::state(format!(
+            return Err(SyncError::schema(format!(
                 "the osm schema has format {version}, but this osmflow-sync reads {SCHEMA_VERSION}: import again, \
                  replacing the osm schema"
             )));
@@ -201,20 +200,10 @@ impl DbState {
             tables: {
                 let name: &str = row.get(6);
                 name.parse().map_err(|_| {
-                    SyncError::state(format!("unknown table layout {name:?} in osm.state"))
+                    SyncError::schema(format!("unknown table layout {name:?} in osm.state"))
                 })?
             },
         })
-    }
-
-    /// Checks that `replication` is the database's stream, as [`osmflow_state::check_stream`] does.
-    pub(crate) fn check_stream(&self, replication: &Replication) -> Result<(), SyncError> {
-        Ok(check_stream(
-            self.url.as_deref(),
-            self.sequence.cast_unsigned(),
-            self.timestamp,
-            replication,
-        )?)
     }
 }
 
@@ -319,7 +308,7 @@ impl Writers {
         for t in self.threads {
             let r = t
                 .join()
-                .unwrap_or_else(|_| Err(SyncError::state("a COPY thread panicked")));
+                .unwrap_or_else(|_| Err(SyncError::schema("a COPY thread panicked")));
             result = result.and(r);
         }
         result
