@@ -7,7 +7,7 @@ use std::{fs, io};
 
 use osmflow::nodes::prelude::*;
 use osmflow::nodes::{NodeStoreError, PagedStore};
-use redb::Database;
+use redb::{Builder, Database, DatabaseError, RepairSession};
 
 use crate::{FilesError, StateStoreError};
 
@@ -29,10 +29,16 @@ pub(crate) fn remove_node_file(path: &Path) -> io::Result<()> {
 
 /// Opens `state.redb`, which is [`FilesError::InUse`] if another process or state holds it open.
 pub(crate) fn open_db(path: &Path) -> Result<Database, StateStoreError> {
-    match Database::open(path) {
-        Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
-            Err(FilesError::InUse(path.to_owned()).into())
-        }
+    db_in_use(path, Database::open(path))
+}
+
+/// `opened`, with the database another process or state holds open as [`FilesError::InUse`].
+fn db_in_use(
+    path: &Path,
+    opened: Result<Database, DatabaseError>,
+) -> Result<Database, StateStoreError> {
+    match opened {
+        Err(DatabaseError::DatabaseAlreadyOpen) => Err(FilesError::InUse(path.to_owned()).into()),
         result => Ok(result?),
     }
 }
@@ -46,11 +52,19 @@ pub(crate) fn open_store(path: &Path) -> Result<PagedStore, StateStoreError> {
 }
 
 /// Fails with [`FilesError::InUse`] if another process or state holds a file of the state in `dir` open, which a new
-/// state must not replace. Files that are missing, or that cannot be opened for another reason, are no one's.
+/// state must not replace. Files that are missing, or that cannot be opened for another reason, are no one's. A
+/// database a crash left unclean is not repaired to find that out: the new state replaces it.
 pub(crate) fn ensure_unused(dir: &Path) -> Result<(), StateStoreError> {
     let (db_path, nodes_path) = (dir.join(STATE_FILE), dir.join(NODES_FILE));
+    let unrepaired = || {
+        Builder::new()
+            .set_repair_callback(RepairSession::abort)
+            .open(&db_path)
+    };
     let opened = [
-        db_path.exists().then(|| open_db(&db_path).map(drop)),
+        db_path
+            .exists()
+            .then(|| db_in_use(&db_path, unrepaired()).map(drop)),
         nodes_path
             .exists()
             .then(|| open_store(&nodes_path).map(drop)),
