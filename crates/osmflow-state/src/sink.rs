@@ -9,6 +9,12 @@ use crate::{Changes, Reader};
 
 /// Receives the batches of changes the state applies, to keep something else current: a database, a SPARQL store,
 /// derived tables.
+///
+/// Each batch has a revision, higher than the one before. A revision names one batch, with one range of sequences: a
+/// batch sent again after a crash or an error has its revision, and a batch the sink did not get that the state
+/// discards, to batch its diffs again in smaller batches ([`State::update`](crate::State::update)), takes its revision
+/// with it, so the next batch's revision is more than one after the sink's. A sink that keeps something of a batch it
+/// failed, by revision, can tell from the revision whether a batch is that one again.
 pub trait Sink {
     /// What a batch can fail with.
     type Error: Error + Send + Sync + 'static;
@@ -16,8 +22,10 @@ pub trait Sink {
     /// The last batch this sink has committed, if it knows. The state asks once in each update that has work to do
     /// or an unfinished batch to run again: it refuses a sink that follows another state or is out of step (not at the
     /// state's revision and sequence), and skips the unfinished batch if the sink has it, which is when the sink's
-    /// revision and sequence are the unfinished batch's. A sink that cannot tell returns none, and is sent an
-    /// unfinished batch again.
+    /// revision and sequence are the unfinished batch's. At the state's revision and sequence, the sink does not have
+    /// the unfinished batch, which is sent again, or discarded if it has more diffs than
+    /// [`UpdateOpts::max_diffs`](crate::UpdateOpts::max_diffs). A sink that cannot tell returns none, and is sent an
+    /// unfinished batch again as it was.
     ///
     /// # Errors
     /// If the sink cannot be read.
@@ -27,7 +35,9 @@ pub trait Sink {
     ///
     /// While this runs, [`Batch::reader`] reads the state as it will be after the batch. The state commits the batch
     /// after this returns: an error stops the update, the state keeps its place before the batch, and the next update
-    /// sends the batch again.
+    /// sends the batch again; or, if [`applied`](Self::applied) shows that the sink does not have it and it has more
+    /// diffs than that update's [`max_diffs`](crate::UpdateOpts::max_diffs), discards it and sends its diffs in
+    /// smaller batches, under new revisions.
     ///
     /// A read of [`Batch::reader`] that fails, as one of a damaged node page does, must fail this: a sink that
     /// commits after ignoring it has a batch the state cannot take back.
@@ -59,7 +69,9 @@ pub struct Batch<'a> {
     /// The state's identity, which an import makes and updates keep: a sink stores it with
     /// [`revision`](Self::revision) and the end of [`sequences`](Self::sequences).
     pub id: i64,
-    /// The state's revision after this batch: the import is 1, and each batch adds one.
+    /// The state's revision after this batch: the import is 1, and each batch's is higher than the one before. It is
+    /// one more, unless batches were discarded before this one: their revisions are skipped, never given to another
+    /// batch.
     pub revision: u64,
     /// The sequences of the diffs merged into the batch.
     pub sequences: RangeInclusive<u64>,

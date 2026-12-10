@@ -44,9 +44,10 @@ fn import_and_update() -> Result<(), Box<dyn std::error::Error>> {
 | `osm.batches`, `osm.state` | the database | each revision's sequences, and where the database is in its stream |
 | `nodes.cache`, `state.redb` | the state directory | the [`osmflow-state`](https://crates.io/crates/osmflow-state) files: every node's location, about 5 bytes per node, and each way's node list with the ways through each node, in a [`redb`](https://www.redb.org) file. The state keeps no tags: the database has them |
 
-* **A revision** (`rev`) numbers each transaction: 1 is the import, and each update batch adds one. A row's `rev` is
-  the revision that last wrote it, so `WHERE rev > $last` finds what changed since, and `osm.changes` adds the
-  deletions.
+* **A revision** (`rev`) numbers each transaction: 1 is the import, and each update batch's is higher than the one
+  before, one more unless the state discarded a batch the database refused (below), whose revision no batch gets. A
+  row's `rev` is the revision that last wrote it, so `WHERE rev > $last` finds what changed since, and `osm.changes`
+  adds the deletions.
 * **A way's `minor`** counts the batches that changed its geometry since its version: OSM gives a way a new version
   when its tags or node list change, not when one of its nodes moves. A moved node rewrites the geometry of every way
   through it, adds 1 to their `minor`, and logs them with action `g`. A new version of the way sets `minor` back to 0.
@@ -152,7 +153,10 @@ when it asks.
 * **A crash between the two commits** leaves the database a batch ahead of the state. The next update sees that the
   database has the batch, and finishes the state's side without writing it again.
 * **A batch the database refuses** is rolled back whole; the state keeps its place before it, and the next update
-  applies the batch again.
+  applies the batch again. If the batch has more diffs than that update's `max_diffs`, the state discards it instead
+  and applies its diffs in batches of `max_diffs`, so a batch too large for the database, as one that runs into a
+  statement timeout, gets through with a lower `max_diffs`. The first of them skips the discarded batch's revision,
+  which leaves a gap in `osm.batches`.
 * **A state or a database lost or damaged,** a state of another import than the database's, or either restored from a
   backup so that they no longer fit (the revision of one is not the other's), is an error that says so. Nothing is
   rebuilt from anything else: import the PBF file again, which makes both anew. A database made by an older version of

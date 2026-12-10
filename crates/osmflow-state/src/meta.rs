@@ -1,5 +1,5 @@
 //! The `meta` table: the state's format, identity, revision, place in its replication stream, the options it was made
-//! with, and the journal of a batch in progress.
+//! with, the journal of a batch in progress, and the revisions around the last batch when batches were discarded.
 
 use osmflow::{Location, Timestamp, varint};
 use redb::{
@@ -26,7 +26,8 @@ pub struct Position {
     pub sequence: u64,
     /// The time of that sequence's state, if known.
     pub timestamp: Option<Timestamp>,
-    /// 1 after the import, one more after each batch.
+    /// 1 after the import, and higher after each batch: one more, or more when batches were discarded before it, as
+    /// [`State::update`](crate::State::update) says.
     pub revision: u64,
 }
 
@@ -38,6 +39,12 @@ pub(crate) struct Meta {
     pub(crate) tags: bool,
     /// The first sequence of the last batch.
     pub(crate) first: u64,
+    /// The revision before the last batch, which the node file is at after a crash between the batch's two commits:
+    /// one less than the position's, unless the batch came after discarded ones, whose revisions it skipped.
+    pub(crate) previous: u64,
+    /// The revision the next batch gets: one more than the position's, unless batches were discarded since, whose
+    /// revisions are not given again.
+    pub(crate) next: u64,
     pub(crate) journal: Option<Journal>,
 }
 
@@ -139,16 +146,28 @@ pub(crate) fn read(db: &Database) -> Result<Option<(u64, Meta)>, StateStoreError
         .get("journal")?
         .map(|v| Journal::decode(v.value()).ok_or_else(|| damaged("journal")))
         .transpose()?;
+    let revision = n("revision")?;
+    // Each is written only when it is not the revision next to the state's; one on the state's other side is damage
+    let previous = number(&table, "previous")?.unwrap_or(revision.saturating_sub(1));
+    if previous >= revision {
+        return Err(damaged("previous"));
+    }
+    let next = number(&table, "next")?.unwrap_or(revision.saturating_add(1));
+    if next <= revision {
+        return Err(damaged("next"));
+    }
     let meta = Meta {
         position: Position {
             id: n("id")?.cast_signed(),
             url,
             sequence: n("sequence")?,
             timestamp,
-            revision: n("revision")?,
+            revision,
         },
         tags: n("tags")? != 0,
         first: n("first")?,
+        previous,
+        next,
         journal,
     };
     Ok(Some((format, meta)))
@@ -181,14 +200,16 @@ pub(crate) fn write_all(txn: &WriteTransaction, meta: &Meta) -> Result<(), State
             ("url", p.url.as_ref().map(|u| u.as_bytes().to_vec())),
         ],
     )?;
-    set_position(txn, p, meta.first)
+    set_position(txn, p, meta.first, meta.previous)
 }
 
-/// Records the place after a batch, and clears the journal.
+/// Records the place after a batch that began at sequence `first` and at revision `previous`, and clears the journal.
+/// The next batch's revision is one more than this one's.
 pub(crate) fn set_position(
     txn: &WriteTransaction,
     p: &Position,
     first: u64,
+    previous: u64,
 ) -> Result<(), StateStoreError> {
     put(
         txn,
@@ -200,6 +221,11 @@ pub(crate) fn set_position(
                 p.timestamp.map(|t| le(t.as_millis().cast_unsigned())),
             ),
             ("first", Some(le(first))),
+            (
+                "previous",
+                (previous + 1 != p.revision).then(|| le(previous)),
+            ),
+            ("next", None),
             ("journal", None),
         ],
     )
@@ -209,6 +235,18 @@ pub(crate) fn set_position(
 pub(crate) fn write_journal(db: &Database, journal: &Journal) -> Result<(), StateStoreError> {
     let txn = db.begin_write()?;
     put(&txn, &[("journal", Some(journal.encode()))])?;
+    txn.commit()?;
+    Ok(())
+}
+
+/// Commits the drop of the journal of a batch that is not to be finished, with the revision after the batch's as the
+/// next batch's, so the batch's revision is never given to another batch.
+pub(crate) fn discard_journal(db: &Database, journal: &Journal) -> Result<(), StateStoreError> {
+    let txn = db.begin_write()?;
+    put(
+        &txn,
+        &[("journal", None), ("next", Some(le(journal.revision + 1)))],
+    )?;
     txn.commit()?;
     Ok(())
 }
