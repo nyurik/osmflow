@@ -3,20 +3,18 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use std::{fs, mem, thread};
+use std::{fs, io, mem, thread};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use osmflow::Timestamp;
 use osmflow::osc::{
-    Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, ServerStates, State, StateError,
-    StateSource as _, locate, path_sequence, sequence_path,
+    Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, STREAM_FILE, ServerStates,
+    State, StateError, StateSource as _, locate, path_sequence, sequence_path,
 };
+use osmflow_testkit::{gzip, state_text, write_files};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -168,19 +166,6 @@ fn diff_xml(sequence: u64, nodes: u64) -> String {
     xml + "</modify></osmChange>\n"
 }
 
-fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
-}
-
-fn state_text(sequence: u64) -> String {
-    format!(
-        "#Sun Nov 08 08:00:47 UTC 2026\nsequenceNumber={sequence}\ntimestamp=2026-11-08T08\\:{:02}\\:00Z\n",
-        sequence % 60
-    )
-}
-
 fn state(sequence: u64) -> State {
     State {
         sequence,
@@ -213,14 +198,6 @@ fn stream(
     files
 }
 
-fn write_stream(dir: &Path, files: &[(String, Vec<u8>)]) {
-    for (path, data) in files {
-        let path = dir.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, data).unwrap();
-    }
-}
-
 /// Checks a diff made by [`stream`].
 fn check(diff: &Diff, sequence: u64, nodes: usize) {
     assert_eq!(diff.state, state(sequence));
@@ -240,7 +217,7 @@ fn sequences(diffs: impl Iterator<Item = Result<Diff, OscError>>) -> Vec<u64> {
 fn local_stream() {
     let dir = temp_dir("replication-local");
     // Sequence 6 exists, but the latest state is 5.
-    write_stream(&dir, &stream(5, 1..=6, 1));
+    write_files(&dir, &stream(5, 1..=6, 1));
     let repl = Replication::local(&dir);
     assert_eq!(repl.dir(), dir);
     assert_eq!(repl.state().unwrap(), state(5));
@@ -282,7 +259,7 @@ fn local_stream() {
 fn read_ahead_keeps_order() {
     // The first diff takes far longer to decode than the rest, which are decoded ahead and must wait for it.
     let dir = temp_dir("replication-order");
-    write_stream(&dir, &stream(20, 1..=20, 200_000));
+    write_files(&dir, &stream(20, 1..=20, 200_000));
     for read_ahead in [1, 2, 4, 16] {
         let mut diffs = Replication::local(&dir)
             .with_read_ahead(read_ahead)
@@ -303,7 +280,7 @@ fn read_ahead_keeps_order() {
 #[test]
 fn errors_end_the_stream() {
     let dir = temp_dir("replication-missing");
-    write_stream(&dir, &stream(5, [1, 2, 4, 5], 1));
+    write_files(&dir, &stream(5, [1, 2, 4, 5], 1));
     let mut diffs = Replication::local(&dir).diffs(1..).unwrap();
     assert_eq!(diffs.next().unwrap().unwrap().state.sequence, 1);
     assert_eq!(diffs.next().unwrap().unwrap().state.sequence, 2);
@@ -433,6 +410,61 @@ fn a_server_without_state_is_not_a_stream() {
 }
 
 #[test]
+fn a_cache_directory_names_its_stream() {
+    let cache = temp_dir("replication-stream-file");
+    let files = stream(5, 1..=5, 1);
+    // A wrong URL leaves no trace in the directory.
+    let repl = Replication::remote(BASE, &cache, Mock::new(&[]));
+    assert!(matches!(repl.state(), Err(OscError::NoStream { .. })));
+    assert_eq!(files_in(&cache), Vec::<String>::new());
+
+    // The first download names the stream, without the trailing slash.
+    let repl = Replication::remote(&format!("{BASE}/"), &cache, Mock::new(&files));
+    check(&repl.diff(3).unwrap(), 3, 1);
+    assert_eq!(fs::read_to_string(cache.join(STREAM_FILE)).unwrap(), BASE);
+
+    // Another stream is refused, by every read, with both URLs; the cache is left as it was.
+    let before = files_in(&cache);
+    let other = Replication::remote("http://other.test/minute", &cache, Mock::new(&files));
+    for error in [
+        other.state().unwrap_err(),
+        other.diff(3).unwrap_err(),
+        other.diff_file(4).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, OscError::CacheOfOtherStream { cached, requested, .. }
+                if cached == BASE && requested == "http://other.test/minute"),
+            "{error}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains(BASE) && text.contains("http://other.test/minute"),
+            "{text}"
+        );
+    }
+    assert_eq!(files_in(&cache), before);
+
+    // The same stream continues, and a local source never reads the file.
+    check(&repl.diff(4).unwrap(), 4, 1);
+    assert_eq!(Replication::local(&cache).diff(3).unwrap().state, state(3));
+}
+
+#[test]
+fn a_cache_from_before_the_stream_file_is_adopted() {
+    let cache = temp_dir("replication-adopt");
+    let files = stream(5, 1..=5, 1);
+    write_files(&cache, &files);
+    assert!(!cache.join(STREAM_FILE).exists());
+    // Cached files are read without a download, and the directory takes the stream's name on the first write.
+    let mock = Mock::new(&files);
+    let repl = Replication::remote(BASE, &cache, mock.clone());
+    check(&repl.diff(3).unwrap(), 3, 1);
+    assert!(!cache.join(STREAM_FILE).exists());
+    assert_eq!(sequences(repl.diffs(3..).unwrap()), [3, 4, 5]);
+    assert_eq!(fs::read_to_string(cache.join(STREAM_FILE)).unwrap(), BASE);
+}
+
+#[test]
 fn remote_stream_is_cached() {
     let cache = temp_dir("replication-remote");
     // The server has sequence 6, but its latest state is 5.
@@ -469,6 +501,7 @@ fn remote_stream_is_cached() {
 
     // The cache holds whole files only, and reads as a local stream.
     let mut cached: Vec<String> = expected.clone();
+    cached.push(STREAM_FILE.to_owned());
     cached.sort();
     assert_eq!(files_in(&cache), cached);
     for (path, data) in &files {
@@ -780,4 +813,48 @@ mod http {
             ]
         );
     }
+}
+
+#[test]
+fn pruning_deletes_cached_files_before_a_sequence_and_never_a_local_stream() {
+    let cache = temp_dir("replication-prune");
+    let files = stream(2002, 1998..=2002, 1);
+    let repl = Replication::remote(BASE, &cache, Mock::new(&files));
+    assert_eq!(
+        sequences(repl.diffs(1998..).unwrap()),
+        [1998, 1999, 2000, 2001, 2002]
+    );
+    let before = files_in(&cache);
+    assert_eq!(before.len(), 12, "{before:?}");
+
+    // A local stream over the same files is the user's own: nothing is deleted
+    assert_eq!(Replication::local(&cache).prune_before(2001).unwrap(), 0);
+    assert_eq!(files_in(&cache), before);
+
+    // 1998, 1999 and 2000 go, 2001's files and later stay, with `state.txt`; the emptied directory goes
+    assert_eq!(repl.prune_before(2001).unwrap(), 6);
+    assert_eq!(
+        files_in(&cache),
+        [
+            "000/002/001.osc.gz",
+            "000/002/001.state.txt",
+            "000/002/002.osc.gz",
+            "000/002/002.state.txt",
+            "state.txt",
+            "stream.url",
+        ]
+    );
+    assert!(!cache.join("000/001").exists());
+    // A second pass finds nothing, and a sequence before them all deletes nothing
+    assert_eq!(repl.prune_before(2001).unwrap(), 0);
+    assert_eq!(repl.prune_before(0).unwrap(), 0);
+
+    // What was pruned is downloaded again
+    let mock = Mock::new(&files);
+    let again = Replication::remote(BASE, &cache, mock.clone());
+    assert_eq!(again.diff(1999).unwrap().state.sequence, 1999);
+    assert_eq!(
+        mock.requests(),
+        ["state.txt", "000/001/999.state.txt", "000/001/999.osc.gz"]
+    );
 }

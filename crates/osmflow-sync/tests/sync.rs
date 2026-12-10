@@ -1,21 +1,16 @@
-//! Imports, updates and rebuilds against the database `OSMFLOW_SYNC_TEST_DB` names, such as
+//! Imports and updates against the database `OSMFLOW_SYNC_TEST_DB` names, such as
 //! `postgresql://postgres@localhost:5435/postgres` (`just test-sync-db` starts one). Its `osm` schema is replaced.
 //! Without it, the test does nothing.
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
-use std::{env, fs, io, thread};
+use std::{env, fs};
 
 use osmflow::Location;
-use osmflow::nodes::PagedStore;
-use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
-use osmflow_sync::{
-    FileStamp, FollowError, FollowOpts, ImportOpts, Mirror, NodeIds, NodeWay, Rebuild, Stop,
-    StopReason, TableLayout, UpdateOpts,
-};
+use osmflow_state::{Applied, Sink as _, State};
+use osmflow_sync::{FollowOpts, ImportOpts, Mirror, NodeIds, TableLayout, UpdateOpts};
 use postgres::{Client, NoTls};
 
 const PBF: &str = concat!(
@@ -60,18 +55,18 @@ const DIFF_1712: &str = r#"<modify>
 </modify>"#;
 
 #[test]
-fn import_update_rebuild() {
+fn import_and_update() {
     let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
         return;
     };
     let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    // The same imports, updates and rebuilds with each layout: one after the other, in one schema
+    // The same imports and updates with each layout: one after the other, in one schema
     for tables in [TableLayout::Packed, TableLayout::Plain] {
-        import_update_rebuild_as(&url, tables);
+        import_and_update_as(&url, tables);
     }
 }
 
-fn import_update_rebuild_as(url: &str, tables: TableLayout) {
+fn import_and_update_as(url: &str, tables: TableLayout) {
     let dir = tempfile::tempdir().unwrap();
     let diffs = dir.path().join("diffs");
     write_state(&diffs, 708, STATE);
@@ -85,17 +80,31 @@ fn import_update_rebuild_as(url: &str, tables: TableLayout) {
     check_metadata(&mut db);
     write_diffs(&diffs, &mut db);
 
-    // A stream whose diff 1708 is at another time is not the database's
+    // The database has the identity and revision of the state it was imported with
+    let at = State::open(&files).unwrap().position().unwrap();
+    assert_eq!(at.revision, 1);
+    assert_eq!(
+        mirror.sink().unwrap().applied().unwrap(),
+        Some(Applied {
+            id: at.id,
+            revision: 1,
+            sequence: at.sequence
+        })
+    );
+    assert_eq!(mirror.state().unwrap().id, at.id);
+
+    // A stream whose diff 1708 is at another time is not the state's
     let other = dir.path().join("other");
     write_state(&other, 708, &STATE.replace("20\\:21", "20\\:22"));
     let err = mirror
         .update(&Replication::local(&other), &until(1709, 1))
         .unwrap_err();
-    assert!(err.to_string().contains("not the database's"), "{err}");
+    assert!(
+        err.to_string().contains("not the stream of this data"),
+        "{err}"
+    );
 
-    // One batch per diff, with the files of revision 1 kept
-    let saved = dir.path().join("saved");
-    copy_dir(&files, &saved);
+    // One batch per diff
     let stats = mirror.update(&replication, &until(1711, 1)).unwrap();
     assert_eq!((stats.batches, stats.diffs, stats.sequence), (3, 3, 1711));
     check_rows(&mut db);
@@ -103,31 +112,8 @@ fn import_update_rebuild_as(url: &str, tables: TableLayout) {
     assert_eq!(minor_rev(&mut db, 178_300_745), (2, 4));
     assert_eq!(minor_rev(&mut db, 210_476_684), (0, 3));
     let one_by_one = rows(&mut db);
-
-    // The files of revision 1 back: the next update brings them up to revision 4, then applies diff 1712. The index
-    // still lists way 210476684 for the node, which is checked and dropped, and gained way 2000000000, of the bench.
-    copy_dir(&saved, &files);
-    let restored = mirror.status().unwrap();
-    assert_eq!(
-        (restored.nodes.unwrap().rev, restored.index.unwrap().rev),
-        (1, 1)
-    );
-    // One open mirror for the lookups and the update. Opening it brings the index up to revision 4 from the
-    // database's rows, which only adds: it still lists way 210476684 for the node.
-    let mut open = mirror.open().unwrap();
-    assert_eq!(
-        open.ways_through(&[NODE]).unwrap(),
-        [way(NODE, 178_300_745), way(NODE, 210_476_684)]
-    );
-    let stats = open.update(&replication, &until(1712, 1)).unwrap();
+    let stats = mirror.update(&replication, &until(1712, 1)).unwrap();
     assert_eq!(stats.batches, 1);
-    // The ways through two nodes, asked in any order, with a repeat and a negative ID
-    let through = open.ways_through(&[13_000_000_000, NODE, NODE, -1]);
-    assert_eq!(
-        through.unwrap(),
-        [way(NODE, 178_300_745), way(13_000_000_000, 2_000_000_000)]
-    );
-    drop(open);
     assert_eq!(
         changes(&mut db, 5),
         [
@@ -137,9 +123,9 @@ fn import_update_rebuild_as(url: &str, tables: TableLayout) {
         ]
         .map(owned)
     );
-    check_files(&mirror, 5);
+    check_state(&mirror, &files, 5);
 
-    update_failures(tables, &mirror, &replication, &mut db, &saved, &one_by_one);
+    a_failing_batch_is_run_again(tables, &mirror, &replication, &mut db, &one_by_one);
 
     // The same diffs in one batch: the same rows, each way changed once
     import(&mirror, tables);
@@ -148,26 +134,9 @@ fn import_update_rebuild_as(url: &str, tables: TableLayout) {
     assert_eq!(rows(&mut db), one_by_one);
     assert_eq!(minor_rev(&mut db, 178_300_745), (1, 2));
     mirror.update(&replication, &until(1712, 60)).unwrap();
-    check_files(&mirror, 3);
+    check_state(&mirror, &files, 3);
     let stats = mirror.update(&replication, &until(1712, 60)).unwrap();
     assert_eq!(stats.batches, 0);
-
-    // The files made again both ways, with the same location for every node the database has
-    let located = db_node_locations(&mirror, &mut db);
-    for from in [
-        Rebuild::Database,
-        Rebuild::Pbf {
-            path: Path::new(PBF),
-            sequence: None,
-            replication: &replication,
-            max_diffs: 2,
-        },
-    ] {
-        fs::remove_file(mirror.index_path()).unwrap();
-        mirror.rebuild(&from).unwrap();
-        check_files(&mirror, 3);
-        assert_same_locations(&mirror, &mut db, &located);
-    }
 }
 
 /// Diff 1709 alone: a way through two nodes at one location, then a third, which PostGIS's `ST_AsTWKB` would give
@@ -210,11 +179,6 @@ fn fixture(url: &str) -> Fixture {
     }
 }
 
-/// The database's sequence.
-fn sequence(mirror: &Mirror) -> i64 {
-    mirror.state().unwrap().sequence
-}
-
 #[test]
 fn follow_applies_the_stream_in_batches_and_stops_when_up_to_date() {
     let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
@@ -222,196 +186,29 @@ fn follow_applies_the_stream_in_batches_and_stops_when_up_to_date() {
     };
     let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
     let f = fixture(&url);
-    let mut open = f.mirror.open().unwrap();
     let opts = FollowOpts {
         max_diffs: 2,
         once: true,
         ..FollowOpts::default()
     };
-    let mut seen = Vec::new();
-    let stats = open
-        .follow(&f.replication, &opts, |_, batch| {
-            seen.push((batch.diffs, batch.sequence));
-            Ok::<_, io::Error>(())
-        })
-        .unwrap();
-    assert_eq!(seen, [(2, 1710), (2, 1712)]);
+    let stats = f.mirror.follow(&f.replication, &opts).unwrap();
     assert_eq!(
         (stats.batches, stats.diffs, stats.sequence, stats.stopped),
         (2, 4, 1712, None)
     );
-    assert_eq!(sequence(&f.mirror), 1712);
+    assert_eq!(f.mirror.state().unwrap().sequence, 1712);
     // Nothing is left, so another pass applies nothing
-    let again = open
-        .follow(&f.replication, &opts, |_, _| Ok::<_, io::Error>(()))
-        .unwrap();
+    let again = f.mirror.follow(&f.replication, &opts).unwrap();
     assert_eq!((again.batches, again.stopped), (0, None));
 }
 
+/// A way through two nodes at one location keeps both points, as the state's node locations do.
 #[test]
-fn follow_finishes_the_batch_and_then_stops_when_requested() {
+fn a_way_with_a_repeated_point_keeps_it() {
     let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
         return;
     };
     let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let stop = Stop::new();
-    let opts = FollowOpts {
-        max_diffs: 1,
-        stop: stop.clone(),
-        ..FollowOpts::default()
-    };
-    let stats = f
-        .mirror
-        .open()
-        .unwrap()
-        .follow(&f.replication, &opts, |_, _| {
-            stop.request();
-            Ok::<_, io::Error>(())
-        })
-        .unwrap();
-    assert_eq!(
-        (stats.batches, stats.sequence, stats.stopped),
-        (1, 1709, Some(StopReason::Requested))
-    );
-    assert_eq!(sequence(&f.mirror), 1709);
-}
-
-#[test]
-fn a_time_limit_that_has_passed_applies_nothing() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let stop = Stop::new().with_max_runtime(Duration::ZERO);
-    let opts = FollowOpts {
-        stop: stop.clone(),
-        ..FollowOpts::default()
-    };
-    let stats = f
-        .mirror
-        .open()
-        .unwrap()
-        .follow(&f.replication, &opts, |_, _| Ok::<_, io::Error>(()))
-        .unwrap();
-    assert_eq!(
-        (stats.batches, stats.sequence, stats.stopped),
-        (0, 1708, Some(StopReason::TimeLimit))
-    );
-
-    // An update stops the same way, and says why it did not reach the sequence it was asked for
-    let update = UpdateOpts {
-        stop,
-        ..UpdateOpts::default()
-    };
-    let stats = f.mirror.update(&f.replication, &update).unwrap();
-    assert_eq!(
-        (stats.batches, stats.sequence, stats.stopped),
-        (0, 1708, Some(StopReason::TimeLimit))
-    );
-    assert_eq!(sequence(&f.mirror), 1708);
-}
-
-#[test]
-fn an_update_that_reaches_its_sequence_has_no_stop_reason() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let stats = f.mirror.update(&f.replication, &until(1710, 1)).unwrap();
-    assert_eq!(
-        (stats.batches, stats.sequence, stats.stopped),
-        (2, 1710, None)
-    );
-}
-
-#[test]
-fn follow_waits_for_newer_diffs_until_the_time_limit() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let mut open = f.mirror.open().unwrap();
-    // Long enough for the one batch to start before it, even on a slow machine
-    let opts = FollowOpts {
-        wait: Duration::from_millis(20),
-        stop: Stop::new().with_max_runtime(Duration::from_secs(1)),
-        ..FollowOpts::default()
-    };
-    let stats = open
-        .follow(&f.replication, &opts, |_, _| Ok::<_, io::Error>(()))
-        .unwrap();
-    // It applied all four diffs, then waited and ended at the limit, up to date
-    assert_eq!(
-        (stats.diffs, stats.sequence, stats.stopped),
-        (4, 1712, None)
-    );
-}
-
-#[test]
-fn a_time_limit_that_passes_during_the_last_batch_ends_the_follow_up_to_date() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let mut open = f.mirror.open().unwrap();
-    let stop = Stop::new().with_max_runtime(Duration::from_secs(1));
-    let opts = FollowOpts {
-        stop: stop.clone(),
-        ..FollowOpts::default()
-    };
-    let stats = open
-        .follow(&f.replication, &opts, |_, _| {
-            // The batch has every diff, and the limit passes before the loop looks again
-            while stop.reason().is_none() {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Ok::<_, io::Error>(())
-        })
-        .unwrap();
-    assert_eq!(
-        (stats.batches, stats.sequence, stats.stopped),
-        (1, 1712, None)
-    );
-}
-
-#[test]
-fn an_error_after_a_batch_ends_the_follow_with_the_batch_committed() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    let f = fixture(&url);
-    let opts = FollowOpts {
-        max_diffs: 1,
-        ..FollowOpts::default()
-    };
-    let err = f
-        .mirror
-        .open()
-        .unwrap()
-        .follow(&f.replication, &opts, |_, _| {
-            Err(io::Error::other("the derived tables failed"))
-        })
-        .unwrap_err();
-    assert!(matches!(err, FollowError::Batch(_)), "{err}");
-    assert_eq!(err.to_string(), "the derived tables failed");
-    assert_eq!(sequence(&f.mirror), 1709);
-}
-
-/// The node file rebuilt from the database has the locations the update gave the nodes of a way with a repeated
-/// point, in either layout.
-#[test]
-fn rebuild_keeps_repeated_points() {
-    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
-        return;
-    };
-    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
-    // Plain first, so the packed import replaces a plain schema, where the other test replaces a packed one
     for tables in [TableLayout::Plain, TableLayout::Packed] {
         let dir = tempfile::tempdir().unwrap();
         let diffs = dir.path().join("diffs");
@@ -423,116 +220,87 @@ fn rebuild_keeps_repeated_points() {
             .update(&Replication::local(&diffs), &until(1709, 1))
             .unwrap();
         let mut db = Client::connect(&url, NoTls).unwrap();
-        let located = db_node_locations(&mirror, &mut db);
-        let at = |id| located.iter().find(|(n, _)| *n == id).map(|(_, l)| *l);
-        assert_eq!(at(13_000_000_001), at(13_000_000_002), "{tables:?}");
-        fs::remove_file(mirror.index_path()).unwrap();
-        mirror.rebuild(&Rebuild::Database).unwrap();
-        assert_same_locations(&mirror, &mut db, &located);
-        // A way whose geometry has fewer points than it has nodes fails the rebuild
-        let (ways, two) = match tables {
-            TableLayout::Packed => (
-                "osm.ways_packed",
-                "ST_AsTWKB('LINESTRING(0 0,1 1)'::geometry, 7)",
-            ),
-            TableLayout::Plain => ("osm.ways", "'SRID=4326;LINESTRING(0 0,1 1)'::geometry"),
-        };
-        db.batch_execute(&format!(
-            "UPDATE {ways} SET geom = {two} WHERE id = 2000000001"
-        ))
-        .unwrap();
-        fs::remove_file(mirror.index_path()).unwrap();
-        let err = mirror.rebuild(&Rebuild::Database).unwrap_err();
-        assert!(err.to_string().contains("way 2000000001"), "{err}");
+        let points: i32 = db
+            .query_one(
+                "SELECT ST_NPoints(geom) FROM osm.ways WHERE id = 2000000001",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(points, 3, "{tables:?}");
     }
 }
 
-/// The node file has the locations of `expected` for the nodes the database has: the differences, if not.
-fn assert_same_locations(mirror: &Mirror, db: &mut Client, expected: &[(i64, Option<Location>)]) {
-    let actual = db_node_locations(mirror, db);
-    assert_eq!(actual.len(), expected.len());
-    let differ: Vec<_> = actual
-        .iter()
-        .zip(expected)
-        .filter(|(a, e)| a != e)
-        .collect();
-    assert!(differ.is_empty(), "(rebuilt, expected): {differ:?}");
+/// A database of another import is refused, and left as it was.
+#[test]
+fn a_database_of_another_state_is_refused() {
+    let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
+        return;
+    };
+    let _db = DB.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let diffs = dir.path().join("diffs");
+    write_state(&diffs, 708, STATE);
+    let replication = Replication::local(&diffs);
+    let mut db = Client::connect(&url, NoTls).unwrap();
+    let first = Mirror::new(&url, dir.path().join("first"));
+    import(&first, TableLayout::Packed);
+    write_diffs(&diffs, &mut db);
+    // The same database imported again, with another state, which is now the one it follows
+    let second = Mirror::new(&url, dir.path().join("second"));
+    import(&second, TableLayout::Packed);
+    assert_ne!(first.state().unwrap().id, 0);
+    let err = first.update(&replication, &until(1709, 1)).unwrap_err();
+    assert!(err.to_string().contains("follows the state"), "{err}");
+    assert_eq!(second.state().unwrap().rev, 1);
+    // The state it follows goes on
+    assert_eq!(
+        second
+            .update(&replication, &until(1709, 1))
+            .unwrap()
+            .batches,
+        1
+    );
 }
 
-/// The node file's location of every node the database has: those of the ways with a geometry, and the tagged nodes.
-fn db_node_locations(mirror: &Mirror, db: &mut Client) -> Vec<(i64, Option<Location>)> {
-    let ids = db
-        .query(
-            "SELECT unnest(nodes) FROM osm.ways WHERE geom IS NOT NULL \
-             UNION SELECT id FROM osm.nodes WHERE geom IS NOT NULL ORDER BY 1",
-            &[],
-        )
-        .unwrap();
-    let store = PagedStore::open_read_only(mirror.node_path()).unwrap();
-    ids.iter()
-        .map(|r| {
-            let id: i64 = r.get(0);
-            (id, store.get(id.cast_unsigned()))
-        })
-        .collect()
-}
-
-/// Updates that fail on an open mirror, from a fresh import: a batch the database refuses, a database behind the
-/// files, and a node file of another database (from the files in `saved`). `one_by_one` holds the rows after diffs
-/// 1709 to 1711 applied one per batch.
-fn update_failures(
+/// A batch the database refuses is rolled back whole, the state keeps its place before it, and the next update runs
+/// it again; a database behind the state is an error.
+fn a_failing_batch_is_run_again(
     tables: TableLayout,
     mirror: &Mirror,
     replication: &Replication,
     db: &mut Client,
-    saved: &Path,
     one_by_one: &[String],
 ) {
-    // The third batch of an update fails after its moved node reached the node file, the first two committed: the
-    // retry on the same mirror applies the third, moving the way through the node, and gives the same rows
     import(mirror, tables);
-    let mut open = mirror.open().unwrap();
     db.batch_execute(
         "CREATE FUNCTION osm.fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'injected'; END $$; \
          CREATE TRIGGER fail BEFORE INSERT ON osm.batches FOR EACH ROW WHEN (NEW.rev = 4) \
          EXECUTE FUNCTION osm.fail();",
     )
     .unwrap();
-    let err = open.update(replication, &until(1711, 1)).unwrap_err();
+    let err = mirror.update(replication, &until(1711, 1)).unwrap_err();
     assert!(format!("{err:?}").contains("injected"), "{err:?}");
+    // The first two batches committed; the third left nothing, not even its moved ways' geometries
+    assert_eq!(mirror.state().unwrap().rev, 3);
     assert_eq!(minor_rev(db, 178_300_745), (1, 2));
+    assert_eq!(changes(db, 4), []);
     db.batch_execute("DROP TRIGGER fail ON osm.batches; DROP FUNCTION osm.fail();")
         .unwrap();
-    let stats = open.update(replication, &until(1711, 1)).unwrap();
-    assert_eq!(stats.batches, 1);
+    // The next update runs the third batch again, and gives the same rows
+    let stats = mirror.update(replication, &until(1711, 1)).unwrap();
+    assert_eq!(stats.sequence, 1711);
+    assert_eq!(mirror.state().unwrap().rev, 4);
     assert_eq!(rows(db), one_by_one);
     assert_eq!(minor_rev(db, 178_300_745), (2, 4));
     assert_eq!(minor_rev(db, 210_476_684), (0, 3));
-    // The files are checked on every update: a database behind them, as after a restore, is an error
+    // A database behind the state, as after a restore from a backup, is an error
     db.batch_execute("UPDATE osm.state SET rev = rev - 1")
         .unwrap();
-    let err = open.update(replication, &until(1712, 1)).unwrap_err();
-    assert!(err.to_string().contains("ahead of the database's"), "{err}");
-    drop(open);
+    let err = mirror.update(replication, &until(1712, 1)).unwrap_err();
+    assert!(err.to_string().contains("out of step"), "{err}");
     db.batch_execute("UPDATE osm.state SET rev = rev + 1")
         .unwrap();
-    // A node file of another database, under an index of this one, is an error of the first update
-    for entry in fs::read_dir(saved).unwrap() {
-        let name = entry.unwrap().file_name();
-        if name.to_string_lossy().starts_with("nodes.cache") {
-            fs::copy(saved.join(&name), mirror.node_path().with_file_name(&name)).unwrap();
-        }
-    }
-    let err = mirror
-        .open()
-        .unwrap()
-        .update(replication, &until(1712, 1))
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("nodes.cache was not made for this database"),
-        "{err}"
-    );
 }
 
 /// The tables and views the layout `tables` makes of `osm.ways`, and an index serving a bbox query on it.
@@ -567,7 +335,7 @@ fn check_geometry(db: &mut Client, tables: TableLayout) {
                 ("00", &[0]),
                 ("02", &[1]),
                 ("01", &[-1]),
-                // Steps 100, +1, -2, +300, the bytes `varint`'s unit test expects of Rust
+                // Steps 100, +1, -2, +300, the bytes `osmflow_state::ids`'s unit test expects of Rust
                 ("c8010203d804", &[100, 101, 99, 399]),
                 // A 5-byte first ID, then small steps up and down
                 (
@@ -690,10 +458,6 @@ fn import(mirror: &Mirror, tables: TableLayout) {
     );
 }
 
-fn way(node: i64, way: i64) -> NodeWay {
-    NodeWay { node, way }
-}
-
 fn until(sequence: u64, max_diffs: u64) -> UpdateOpts {
     UpdateOpts {
         max_diffs,
@@ -746,20 +510,6 @@ fn write_diff(dir: &Path, n: u32, diff: &str) {
         n - 709
     );
     write_state(dir, n, &state);
-}
-
-/// Makes directory `to` a copy of the files of `from`.
-fn copy_dir(from: &Path, to: &Path) {
-    if to.exists() {
-        fs::remove_dir_all(to).unwrap();
-    }
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
-        }
-    }
 }
 
 /// The metadata columns of a node, a way and a relation just imported, as `dump --metadata` shows them in the
@@ -855,20 +605,17 @@ fn check_rows(db: &mut Client) {
     assert_eq!(changes(db, 4), [("w", 178_300_745, "g")].map(owned));
 }
 
-/// The files are at revision `rev`, with the nodes where the last diff put them.
-fn check_files(mirror: &Mirror, rev: i64) {
+/// The state is at revision `rev`, with the nodes where the last diff put them, and the database is at the same.
+fn check_state(mirror: &Mirror, dir: &Path, rev: u64) {
     let status = mirror.status().unwrap();
-    let stamp = FileStamp {
-        id: Some(status.db.id),
-        rev,
-    };
-    assert_eq!(status.nodes.unwrap(), stamp);
-    assert_eq!(status.index.unwrap(), stamp);
-    let store = PagedStore::open_read_only(mirror.node_path()).unwrap();
+    let at = status.state.unwrap();
+    assert_eq!((at.id, at.revision), (status.db.id, rev));
+    assert_eq!(status.db.rev.cast_unsigned(), rev);
+    let state = State::open(dir).unwrap();
+    let reader = state.reader().unwrap();
     for (id, lat, lon) in [(NODE, 10.33, -109.23), (13_000_000_000, 10.4, -109.3)] {
-        let id = id.cast_unsigned();
         assert_eq!(
-            store.get(id),
+            reader.location(id).unwrap(),
             Some(Location::from_degrees(lat, lon)),
             "{id}"
         );

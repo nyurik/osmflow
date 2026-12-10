@@ -16,6 +16,7 @@ use crate::generated::raw::osmflow_raw::{
 use crate::model::{Member, MemberType};
 use crate::packed::{self, Value};
 use crate::time::Timestamp;
+use crate::varint::{self, unzigzag};
 
 type FResult<T> = result::Result<T, PbfFormatError>;
 
@@ -468,7 +469,7 @@ impl Objects {
         packed::fields(msg, what, |field, value| match (field, value) {
             (1, Value::Varint(v)) => {
                 id = Some(if zigzag_id {
-                    packed::zigzag(v)
+                    unzigzag(v)
                 } else {
                     v.cast_signed()
                 });
@@ -518,8 +519,8 @@ impl Nodes {
         let (mut lat, mut lon) = (None, None);
         self.objects.push(msg, "node", true, ctx, |field, value| {
             match (field, value) {
-                (8, Value::Varint(v)) => lat = Some(packed::zigzag(v)),
-                (9, Value::Varint(v)) => lon = Some(packed::zigzag(v)),
+                (8, Value::Varint(v)) => lat = Some(unzigzag(v)),
+                (9, Value::Varint(v)) => lon = Some(unzigzag(v)),
                 (8 | 9, _) => return Err(PbfFormatError::Message("node")),
                 _ => {}
             }
@@ -612,18 +613,18 @@ impl Ways {
                         Ok(())
                     }
                     Value::Varint(v) => {
-                        packed::push_varint(refs, v);
+                        varint::write(refs, v);
                         Ok(())
                     }
                     Value::Fixed => Err(PbfFormatError::Packed("way refs")),
                 },
                 9 => packed::values(value, "way latitudes", |v| {
-                    lat = lat.wrapping_add(packed::zigzag(v));
+                    lat = lat.wrapping_add(unzigzag(v));
                     lats.push(lat);
                     Ok(())
                 }),
                 10 => packed::values(value, "way longitudes", |v| {
-                    lon = lon.wrapping_add(packed::zigzag(v));
+                    lon = lon.wrapping_add(unzigzag(v));
                     lons.push(lon);
                     Ok(())
                 }),
@@ -668,7 +669,7 @@ impl Relations {
                     push_index(roles, v, "member roles")
                 }),
                 9 => packed::values(value, "member ids", |v| {
-                    id = id.wrapping_add(packed::zigzag(v));
+                    id = id.wrapping_add(unzigzag(v));
                     ids.push(id);
                     Ok(())
                 }),
@@ -1228,9 +1229,9 @@ impl Iterator for Refs<'_> {
     #[inline]
     fn next(&mut self) -> Option<i64> {
         // The varints were checked when the block was decoded.
-        let v = packed::varint(self.packed, &mut self.pos)?;
+        let v = varint::read(self.packed, &mut self.pos)?;
         self.left -= 1;
-        self.id = self.id.wrapping_add(packed::zigzag(v));
+        self.id = self.id.wrapping_add(unzigzag(v));
         Some(self.id)
     }
 

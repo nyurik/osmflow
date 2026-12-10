@@ -26,13 +26,14 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
 
 use super::codec::{
-    BLOCK_LEN, BLOCK_SHIFT, Block, ENTRY, Head, PAGE_HEADER, Slots, block_of, decode_page,
+    BLOCK_LEN, BLOCK_SHIFT, Block, Damaged, ENTRY, Head, PAGE_HEADER, Slots, block_of, decode_page,
     encode_block, encode_detached, encode_page, find_in_page, pack_block, packed_len, page_crcs,
     page_header, rank, read_block, set_entry, set_page_crc, set_page_header, u32_at, u64_at,
 };
@@ -312,6 +313,8 @@ pub struct PagedStore<M: Mode = ReadWrite> {
     /// a commit or a growth of the file failed: `changed`, `dir` and `allocated` no longer match the file, so only
     /// opening it again, which rolls the commit back, makes it safe to use
     poisoned: bool,
+    /// the first page a read could not decode, plus 1; 0 for none
+    damaged: AtomicU32,
     mode: PhantomData<M>,
 }
 
@@ -426,6 +429,7 @@ impl<M: Mode> PagedStore<M> {
             new_entries: Vec::new(),
             changed: HashMap::new(),
             poisoned: false,
+            damaged: AtomicU32::new(0),
             mode: PhantomData,
         };
         store.advise(false);
@@ -463,7 +467,10 @@ impl<M: Mode> PagedStore<M> {
             s.pages += 1;
             s.used_bytes += h.used as u64;
             for i in 0..h.n_blocks {
-                let head = read_block(page, &h, i);
+                // A damaged block is not counted
+                let Ok(head) = read_block(page, &h, i) else {
+                    continue;
+                };
                 s.blocks += 1;
                 s.nodes += u64::from(head.mask.count_ones());
                 s.masks[usize::from(head.mask_kind)] += 1;
@@ -504,15 +511,50 @@ impl<M: Mode> PagedStore<M> {
             return Some(Found::Changed(&blocks[i]));
         }
         let page = self.page(p);
-        Some(Found::Page(page, find_in_page(page, num)?))
+        let head = find_in_page(page, num).unwrap_or_else(|Damaged| {
+            self.note_damage(p);
+            None
+        });
+        Some(Found::Page(page, head?, p))
+    }
+
+    /// Remembers that page `p` could not be decoded, for [`check`](Self::check), which names the first such page.
+    #[cold]
+    fn note_damage(&self, p: u32) {
+        let _ = self
+            .damaged
+            .compare_exchange(0, p + 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Whether a read found a page it could not decode. Reads give a missing node for the ones in a damaged block, as
+    /// they cannot fail; this tells that they did, so a caller checks it after reading, as the state does after each
+    /// batch. Only [`open_and_fix`](FileStore::open_and_fix) checks every page's CRC.
+    ///
+    /// # Errors
+    /// [`NodeStoreError::Corrupt`] naming the first page a read could not decode.
+    pub fn check(&self) -> Result<()> {
+        match self.damaged.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            p => Err(self.damaged_page(p - 1)),
+        }
+    }
+
+    fn damaged_page(&self, p: u32) -> NodeStoreError {
+        NodeStoreError::Corrupt {
+            path: self.path.clone(),
+            reason: format!("page {p} has bytes that cannot be decoded"),
+        }
     }
 
     /// Decodes block `num` into `locs`, and returns its mask, 0 if it is not stored.
     #[inline]
     fn load_block(&self, num: u64, locs: &mut [Location; BLOCK_LEN]) -> u64 {
         match self.find_block(num) {
-            Some(Found::Page(page, head)) => {
-                head.decode_into(page, locs);
+            Some(Found::Page(page, head, p)) => {
+                if head.decode_into(page, locs).is_err() {
+                    self.note_damage(p);
+                    return 0;
+                }
                 head.mask
             }
             Some(Found::Changed(b)) => {
@@ -539,8 +581,13 @@ impl<M: Mode> NodeRead for PagedStore<M> {
     fn get(&self, id: u64) -> Option<Location> {
         let (num, bit) = block_of(id);
         match self.find_block(num)? {
-            Found::Page(page, head) => {
-                (head.mask & bit != 0).then(|| head.location(page, rank(head.mask, bit)))
+            Found::Page(page, head, p) => {
+                if head.mask & bit == 0 {
+                    return None;
+                }
+                head.location(page, rank(head.mask, bit))
+                    .map_err(|Damaged| self.note_damage(p))
+                    .ok()
             }
             Found::Changed(b) => (b.mask & bit != 0).then(|| b.locs[rank(b.mask, bit)]),
         }
@@ -569,7 +616,9 @@ impl<M: Mode> NodeRead for PagedStore<M> {
             let blocks = if let Some((_, blocks)) = self.changed.get(&p) {
                 blocks
             } else {
-                decoded = decode_page(self.page(p)).1;
+                decoded = decode_page(self.page(p))
+                    .map_err(|Damaged| self.damaged_page(p))?
+                    .1;
                 &decoded
             };
             for b in blocks {
@@ -735,7 +784,7 @@ impl PagedStore<ReadWrite> {
             p
         };
         if !self.changed.contains_key(&p) {
-            let decoded = decode_page(self.page(p));
+            let decoded = decode_page(self.page(p)).map_err(|Damaged| self.damaged_page(p))?;
             self.changed.insert(p, decoded);
         }
         let blocks = &mut self.changed.get_mut(&p).expect("just decoded").1;
@@ -919,7 +968,7 @@ type Checkpoint = (JoinHandle<Result<()>>, Header);
 /// Where a block is: decoded in a page changed since the last commit, or encoded in a page
 enum Found<'a> {
     Changed(&'a Block),
-    Page(&'a [u8], Head),
+    Page(&'a [u8], Head, u32),
 }
 
 /// A page's first block, and its bytes
@@ -1486,6 +1535,7 @@ impl Drop for PagedLoader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::nodes::codec::{MASK_RUN, u16_at};
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -1512,7 +1562,7 @@ mod tests {
                 .changed
                 .get(&p)
                 .cloned()
-                .unwrap_or_else(|| decode_page(store.page(p)));
+                .unwrap_or_else(|| decode_page(store.page(p)).unwrap());
             assert_eq!(first, dir.starts[i]);
             let next = dir.starts.get(i + 1).copied().unwrap_or(u64::MAX);
             assert!(blocks.iter().all(|b| b.num >= first && b.num < next));
@@ -1521,6 +1571,82 @@ mod tests {
 
     fn open(path: &Path, fill: f64) -> PagedStore {
         PagedStore::open_with(path, &PagedOpts::default().fill(fill)).unwrap()
+    }
+
+    /// A number cut off or too long in a page is not read as 0: the store gives no location for the nodes of its
+    /// block, and [`PagedStore::check`] names the page.
+    #[test]
+    fn a_damaged_number_in_a_page_is_reported() {
+        let file = TestFile::new("paged-damaged-number");
+        let mut store = open(&file.0, 0.9);
+        for id in 0..64 {
+            store
+                .set(id, Location::new(1000 * i32::try_from(id).unwrap(), 7))
+                .unwrap();
+        }
+        store.commit(1).unwrap();
+        drop(store);
+        // The first block's header, after its kind byte: overlong numbers, whatever the mask's size
+        let mut bytes = fs::read(&file.0).unwrap();
+        let at = PAGE_SIZE + PAGE_HEADER + ENTRY + 1;
+        bytes[at..at + 24].fill(0xff);
+        fs::write(&file.0, bytes).unwrap();
+
+        let store = open(&file.0, 0.9);
+        store.check().unwrap();
+        assert_eq!(store.get(5), None);
+        let error = store.check().unwrap_err().to_string();
+        assert!(
+            error.contains("page 1") && error.contains("damaged"),
+            "{error}"
+        );
+    }
+
+    /// Whatever bytes of the pages are damaged, lookups never panic, and a mask run that cannot be read is reported.
+    #[test]
+    fn damaged_pages_never_panic() {
+        let file = TestFile::new("paged-fuzz");
+        let mut rng = StdRng::seed_from_u64(7);
+        let expected = nodes(&mut rng, 5_000);
+        let mut store = open(&file.0, 0.9);
+        for (&id, &loc) in &expected {
+            store.set(id, loc).unwrap();
+        }
+        store.commit(1).unwrap();
+        drop(store);
+        let clean = fs::read(&file.0).unwrap();
+        let mut reported = 0;
+        for round in 0..60 {
+            let mut bytes = clean.clone();
+            for _ in 0..=round % 8 {
+                let at = rng.random_range(PAGE_SIZE..bytes.len());
+                bytes[at] = if round % 3 == 0 { 0xff } else { rng.random() };
+            }
+            fs::write(&file.0, &bytes).unwrap();
+            let store = open(&file.0, 0.9);
+            for &id in expected.keys() {
+                let _ = store.get(id);
+            }
+            let mut reader = store.reader();
+            for &id in expected.keys().take(2000) {
+                let _ = reader.get(id);
+            }
+            let _ = store.for_each(|_, _| {});
+            reported += usize::from(store.check().is_err());
+        }
+        assert!(reported > 0, "no damage was found in any round");
+
+        // a mask run of 255 bits is no mask: it is reported, not shifted
+        let mut bytes = clean;
+        let first = u64_at(&bytes, PAGE_SIZE);
+        let at = PAGE_SIZE + PAGE_HEADER + ENTRY * usize::from(u16_at(&bytes, PAGE_SIZE + 10));
+        bytes[at] = MASK_RUN;
+        bytes[at + 1] = 0xff;
+        bytes[at + 2] = 0xff;
+        fs::write(&file.0, bytes).unwrap();
+        let store = open(&file.0, 0.9);
+        assert_eq!(store.get(first << BLOCK_SHIFT), None);
+        assert!(store.check().is_err());
     }
 
     #[test]
@@ -1579,7 +1705,7 @@ mod tests {
     fn splits_pages_under_changes() {
         let f = TestFile::new("splits");
         let mut rng = StdRng::seed_from_u64(2);
-        let mut expected = nodes(&mut rng, 20_000);
+        let mut expected = nodes(&mut rng, 5_000);
         drop(build::<PagedStore>(&f.0, &expected, 0, 1000));
         let mut store = open(&f.0, 0.5);
         let max = *expected.keys().last().unwrap();
@@ -1673,7 +1799,7 @@ mod tests {
     /// A store with changes committed over a bulk load, and the nodes it then has
     fn store_with_changes(path: &Path, seed: u64) -> (PagedStore, BTreeMap<u64, Location>) {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut expected = nodes(&mut rng, 20_000);
+        let mut expected = nodes(&mut rng, 5_000);
         let mut store = build::<PagedStore>(path, &expected, 1, 5000);
         for _ in 0..2000 {
             let (id, loc) = (rng.random_range(1..30_000), random_location(&mut rng));

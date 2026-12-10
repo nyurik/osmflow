@@ -54,7 +54,7 @@ pub use self::http::HttpFetch;
 pub use self::parse::OscReader;
 pub use self::plan::{COMMIT_DELAY, Located, PARALLEL, Start, StateSource, Step, locate, plan};
 pub use self::replication::{
-    Diff, Diffs, Fetch, Replication, ServerStates, State, path_sequence, sequence_path,
+    Diff, Diffs, Fetch, Replication, STREAM_FILE, ServerStates, State, path_sequence, sequence_path,
 };
 use crate::Timestamp;
 use crate::model::{Location, Member, MemberType};

@@ -4,10 +4,10 @@
 //! `int8[]`, by the database's [`TableLayout`].
 
 use osmflow::{Info, Location, Member, MemberType, Timestamp, osc};
+use osmflow_state::ids::pack_ids;
 use twkb::{write_scaled_line_string, write_scaled_point};
 
 use crate::TableLayout;
-use crate::varint::pack_ids;
 
 /// The start of a binary `COPY` stream: its signature, no flags, and no header extension.
 pub(crate) const HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
@@ -325,26 +325,6 @@ fn xy(loc: Location) -> [i64; 2] {
     [loc.lon.into(), loc.lat.into()]
 }
 
-/// A point or a line string of TWKB with OSM's 7 digits, as the database holds them, decoded for [`locations`];
-/// `None` for anything else, or for an ordinate beyond a [`Location`]'s.
-pub(crate) fn osm_twkb(buf: &[u8]) -> Option<twkb::Twkb> {
-    let g = twkb::Twkb::new(buf).ok()?;
-    let header = g.header();
-    let osm = header.precision().xy == DIGITS && header.dimension() == twkb::Dimension::Xy;
-    (osm && g.stored_coords().iter().all(|&v| i32::try_from(v).is_ok())).then_some(g)
-}
-
-/// The locations of a geometry [`osm_twkb`] decoded, every point kept.
-pub(crate) fn locations(g: &twkb::Twkb) -> impl ExactSizeIterator<Item = Location> + '_ {
-    // osm_twkb checked that each ordinate fits
-    let ordinate = |v: i64| i32::try_from(v).unwrap_or_default();
-    g.stored_coords()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(move |&[x, y]| Location::new(ordinate(y), ordinate(x)))
-}
-
 /// Writes `s` as a JSON string.
 fn json_str(b: &mut Vec<u8>, s: &str) {
     b.push(b'"');
@@ -369,9 +349,28 @@ mod tests {
     use super::*;
     use crate::db::Table;
 
-    /// The locations TWKB holds, as `rebuild` reads them.
+    /// The locations of a point or a line string of TWKB with OSM's 7 digits; none for anything else, or for an
+    /// ordinate beyond a [`Location`]'s.
     fn twkb_locations(buf: &[u8]) -> Vec<Location> {
-        osm_twkb(buf).iter().flat_map(locations).collect()
+        let Ok(g) = twkb::Twkb::new(buf) else {
+            return Vec::new();
+        };
+        let header = g.header();
+        let osm = header.precision().xy == DIGITS && header.dimension() == twkb::Dimension::Xy;
+        let ordinates: Option<Vec<i32>> = g
+            .stored_coords()
+            .iter()
+            .map(|&v| i32::try_from(v).ok())
+            .collect();
+        match ordinates {
+            Some(o) if osm => o
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[x, y]| Location::new(y, x))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The fields of each row of `rows`, walked by their lengths.

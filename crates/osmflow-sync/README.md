@@ -13,14 +13,16 @@ replication diffs after it, so the database follows OpenStreetMap minute by minu
 row says when it last changed, and a log lists every change, so tables made from these can be kept current too.
 
 The `osmflow` command runs it ([`osmflow sync`](https://github.com/nyurik/osmflow/tree/main/crates/osmflow-cli#osmflow-sync)); this crate is the library
-behind it, built on [`osmflow`](https://crates.io/crates/osmflow).
+behind it, built on [`osmflow`](https://crates.io/crates/osmflow) and on [`osmflow-state`](https://crates.io/crates/osmflow-state),
+a copy of OpenStreetMap's topology in local files that applies the diffs and hands each batch to a sink: the database
+is that sink ([`PgSink`]).
 
 ```rust,no_run
 use osmflow::osc::Replication;
 use osmflow_sync::{ImportOpts, Mirror, UpdateOpts};
 
 fn import_and_update() -> Result<(), Box<dyn std::error::Error>> {
-    let mirror = Mirror::new("postgresql://postgres@localhost/osm", "osm-files");
+    let mirror = Mirror::new("postgresql://postgres@localhost/osm", "osm-state");
     // A Geofabrik extract's header gives its replication stream and sequence
     mirror.import("district-of-columbia.osm.pbf", None, &ImportOpts::default())?;
     // The diffs after the extract's sequence, from the directory a replication server's files were saved in
@@ -40,8 +42,7 @@ fn import_and_update() -> Result<(), Box<dyn std::error::Error>> {
 | `osm.relations` | the database | every relation: the same, with `member_types`, `member_ids` and `member_roles` |
 | `osm.changes` | the database | each row change after the import: `id, rev, kind, action` |
 | `osm.batches`, `osm.state` | the database | each revision's sequences, and where the database is in its stream |
-| `nodes.cache` | the directory | every node's location, a [`PagedStore`](https://docs.rs/osmflow/latest/osmflow/nodes/struct.PagedStore.html): about 5 bytes per node |
-| `ways.redb` | the directory | the reverse index: the ways through each node, in a [`redb`](https://www.redb.org) file |
+| `nodes.cache`, `state.redb` | the state directory | the [`osmflow-state`](https://crates.io/crates/osmflow-state) files: every node's location, about 5 bytes per node, and each way's node list with the ways through each node, in a [`redb`](https://www.redb.org) file. The state keeps no tags: the database has them |
 
 * **A revision** (`rev`) numbers each transaction: 1 is the import, and each update batch adds one. A row's `rev` is
   the revision that last wrote it, so `WHERE rev > $last` finds what changed since, and `osm.changes` adds the
@@ -49,9 +50,8 @@ fn import_and_update() -> Result<(), Box<dyn std::error::Error>> {
 * **A way's `minor`** counts the batches that changed its geometry since its version: OSM gives a way a new version
   when its tags or node list change, not when one of its nodes moves. A moved node rewrites the geometry of every way
   through it, adds 1 to their `minor`, and logs them with action `g`. A new version of the way sets `minor` back to 0.
-* **The ways through a node** come from the reverse index: [`Mirror::open`], then `ways_through`, the lookup an
-  update makes itself. It may list a way that no longer has the node, after a crash between the database's commit
-  and the index's, and may miss ways after a failed update until the next one succeeds.
+* **The ways through a node** come from the state's reader, `State::reader` and `Reader::ways_through`, the lookup an
+  update makes itself. A way's `nodes` column also lists its nodes, as the state has them.
 * **`rev`, `minor` and `osm.changes` depend on the batches:** a way whose nodes move in two diffs has `minor` 2 if the
   diffs were applied in two batches, and 1 if in one, and the log lists each object once per batch. Two databases
   kept from one stream have the same rows otherwise.
@@ -70,7 +70,7 @@ fn import_and_update() -> Result<(), Box<dyn std::error::Error>> {
   `int8[]`, and the index is `osm.ways USING gist (geom)`.
 * **Geometry** is NULL for a way with fewer than two nodes, or with a node the data does not have, as at the edge of
   an extract.
-* **Untagged nodes** are only in the node file. Their locations are in the ways' geometries.
+* **Untagged nodes** are only in the state's node file. Their locations are in the ways' geometries.
 * **Metadata** (`version`, `changeset`, `ts`) is NULL where the data leaves it out: Geofabrik's public files have no
   changesets. User names and IDs are not kept.
 
@@ -87,50 +87,54 @@ objects, and the nodes they move add to their ways' `minor`.
 
 ## Updates
 
-An update reads the diffs after the database's sequence, from a replication server through a cache directory or from
-a directory, after checking that the stream is the database's: its diff at the database's sequence must have the
-time the database has for it. It applies up to `max_diffs` of them (60 by default) in one transaction: of each object changed, only
-its last version is written. Each batch:
+An update is the state's: it reads the diffs after the state's sequence, from a replication server through a cache
+directory or from a directory, after checking that the stream is the state's: its diff at the state's sequence must
+have the time the state has for it. It merges up to `max_diffs` of them (60 by default) into one batch: of each object
+changed, only its last version. The state applies the batch to its own files, and hands it to the database, which
+writes it in one transaction that commits before the state does:
 
-1. sets the changed nodes' locations in the node file, and finds the ways through the moved ones in the reverse index;
-2. reads the old node lists of those ways and of the changed ways, in one query;
-3. writes the new rows with `COPY` into temporary tables, merged into the tables with one statement each, and the
-   deletions, the change log, the batch and the new state, in one transaction;
-4. then commits the node file and the reverse index, with the new revision as their stamp.
+1. the rows of the changed objects are written with `COPY` into temporary tables, merged into the tables with one
+   statement each, and the deleted ones are deleted;
+2. the ways whose geometry changed only because a node of theirs moved, which the batch lists, get their new geometry
+   from the state's node locations, with `minor` and `rev` raised;
+3. the change log, the batch, and the state's identity, revision and sequence in `osm.state` are written, and the
+   transaction commits.
+
+The ways' old node lists are not read from the database: the state has them. The database keeps no geometry of a
+relation, so the relations whose members moved need nothing.
+
+A remote stream's cached diffs of earlier sequences are deleted after each batch, so the cache stays small; a diff
+needed again is downloaded again.
 
 ## Following the stream, and stopping
 
-[`OpenMirror::follow`] applies the diffs one batch at a time and keeps doing it as the stream grows: it waits for a
-newer diff when the database is up to date, or returns at once with [`FollowOpts::once`]. After each batch commits it
-calls a function of yours with the mirror and the batch's statistics, the place to update tables derived from the
-database before the next batch.
+[`Mirror::follow`] applies the diffs one batch at a time and keeps doing it as the stream grows: it waits for a newer
+diff when the database is up to date, or returns at once with [`FollowOpts::once`]. To do more with each batch, such
+as updating tables derived from the database, make the state's [`State::follow`](osmflow_state::State::follow) a sink
+of your own that calls [`PgSink`], from [`Mirror::sink`].
 
-A [`Stop`] ends it between batches, never in the middle of one, so the database and its files stay consistent. It
+A [`Stop`] ends it between batches, never in the middle of one, so the database and the state stay consistent. It
 asks when its time limit passes ([`Stop::with_max_runtime`]), when any thread calls [`Stop::request`], and with the
 `signals` feature on Ctrl+C, SIGTERM and SIGHUP (`Stop::on_signals`, while the guard it returns lives): the first
 signal finishes the batch in progress and stops; a second ends the process at once with exit status 130, rolling the
-batch back, and the next update repairs what it left half done, as after a crash. osmflow prints nothing itself: the
+batch back, and the next update does it again, as after a crash. osmflow prints nothing itself: the
 function given to `on_signals` tells the user. [`UpdateOpts::stop`] gives a plain [`update`](Mirror::update) the same
 check, and [`UpdateStats::stopped`] says why either ended early.
 
 ```rust,no_run
-use std::convert::Infallible;
 use std::time::Duration;
 
 use osmflow::osc::Replication;
 use osmflow_sync::{FollowOpts, Mirror, Stop};
 
 fn follow_for_twenty_minutes() -> Result<(), Box<dyn std::error::Error>> {
-    let mirror = Mirror::new("postgresql://postgres@localhost/osm", "osm-files");
+    let mirror = Mirror::new("postgresql://postgres@localhost/osm", "osm-state");
     let replication = Replication::local("district-of-columbia-updates");
     let opts = FollowOpts {
         stop: Stop::new().with_max_runtime(Duration::from_secs(20 * 60)),
         ..FollowOpts::default()
     };
-    let stats = mirror.open()?.follow(&replication, &opts, |_mirror, batch| {
-        println!("applied {} diffs, now at sequence {}", batch.diffs, batch.sequence);
-        Ok::<(), Infallible>(())
-    })?;
+    let stats = mirror.follow(&replication, &opts)?;
     match stats.stopped {
         None => println!("up to date at sequence {}", stats.sequence),
         Some(reason) => println!("stopped early at sequence {}: {reason:?}", stats.sequence),
@@ -139,20 +143,20 @@ fn follow_for_twenty_minutes() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## The files after a crash, and when they are lost
+## The state and the database after a crash, and when they are lost
 
-The database commits first, and the two files after it, so a file is never ahead of the database. Each file carries
-the database's identity, a random number made by the import, and the revision it is up to.
+The database commits a batch before the state does, in the order the state's update documents. `osm.state` holds the
+identity of the state the database follows and the revision and sequence of the last batch applied, committed in the batch's transaction, which [`PgSink`] gives the state
+when it asks.
 
-* **A file behind the database,** after a crash between the two commits, catches up when the next update opens it.
-  The node file applies again the node changes of the diffs since its revision, from the cache. The reverse index adds
-  again the node lists of the ways written since its revision, from the database. Entries of ways that lost a node
-  stay in the index, but every way the index gives is checked against its node list, so an outdated entry only costs
-  a lookup.
-* **A file lost or damaged,** or ahead of a database restored from a backup, is made again by `rebuild`, which only
-  reads the database. The node locations come from the database, which has every node of a way with a geometry and
-  every tagged node; or from a PBF file, such as a new download, and the diffs after it up to the database's sequence,
-  which gives every node. The reverse index always comes from the database.
+* **A crash between the two commits** leaves the database a batch ahead of the state. The next update sees that the
+  database has the batch, and finishes the state's side without writing it again.
+* **A batch the database refuses** is rolled back whole; the state keeps its place before it, and the next update
+  applies the batch again.
+* **A state or a database lost or damaged,** a state of another import than the database's, or either restored from a
+  backup so that they no longer fit (the revision of one is not the other's), is an error that says so. Nothing is
+  rebuilt from anything else: import the PBF file again, which makes both anew. A database made by an older version of
+  this crate, whose `osm.state` has another format, is the same: import again.
 
 ## Connections
 
@@ -178,29 +182,16 @@ libpq would read `~/.postgresql/root.crt`, which is never read here.
 
 ## Performance
 
-Measured on a laptop (16 cores, NVMe disk) with PostgreSQL 18 and PostGIS 3.6 in Docker on the same machine, its
-`shared_buffers` 2 GB and `max_wal_size` 16 GB:
-
-| | District of Columbia | New York City |
-|---|---|---|
-| Nodes, ways, relations | 1.96 M, 286 k, 5.3 k | 5.85 M, 1.10 M, 18 k |
-| Import, in all | 2.3 s | 5.5 s, with 12 connections |
-| Of it: the node file | 0.1 s | 0.3 s |
-| Of it: copying the rows | 1.3 s | 3.8 s |
-| Of it: primary keys, `ANALYZE` and the reverse index | 0.8 s | 1.2 s |
-| A day's diff, about 300 to 2,000 changes | 20 to 100 ms | |
-
-* **The import is bound by the database:** with 2, 4, 8 and 12 connections, New York City's rows took 7.7, 5.3, 4.2
-  and 3.8 s to copy. Parsing `jsonb` is the largest part of the database's work: a `COPY` of New York City's ways on
-  one connection took 8.4 s with the tags as `jsonb`, and 5.2 s with them as text.
+* **The import is bound by the database:** the rows are copied on several connections at once, and parsing `jsonb`
+  is the largest part of the database's work.
 * **Settings that help an import:** a large `maintenance_work_mem` and `max_parallel_maintenance_workers` for the
   primary keys, and a large `max_wal_size`. The import turns autovacuum off on its tables while it loads them.
 
 ## Limits
 
-* The import and the rebuilds sort the reverse index's (node, way) pairs, and a rebuild from the database its node
-  locations, 16 bytes each, in runs of 1 GiB sorted on all cores, written to temporary files in the directory and
-  merged, with at most three runs in memory: District of Columbia's 2.3 million pairs fit in one run in memory, and the planet's 13 billion would
-  take 13 billion times 16 bytes, about 210 GB, of disk while they are sorted (computed, not measured).
+* The import's state sorts the (node, way) pairs of its indexes, 16 bytes each, in runs of 1 GiB sorted on all cores,
+  written to temporary files in the state directory and merged, with at most three runs in memory: District of
+  Columbia's 2.3 million pairs fit in one run in memory, and the planet's 13 billion would take 13 billion times 16
+  bytes, about 210 GB, of disk while they are sorted (computed, not measured).
 * Each update is one replication stream, the one the database was imported with; the planet's minute, hour and day
   streams number their diffs each their own way.

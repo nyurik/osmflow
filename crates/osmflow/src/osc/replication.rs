@@ -26,6 +26,12 @@ use crate::time::Timestamp;
 const CHECKED_TRIES: u32 = 3;
 const CHECK_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// The file of a cache directory that names the stream it belongs to: the server's base URL, without a trailing slash.
+/// [`Replication`] writes it the first time it uses a directory as the cache of a server, and refuses a directory whose
+/// file names another server ([`OscError::CacheOfOtherStream`]); a directory that has cached files but no such file is
+/// taken as the stream's own. A stream read from a local directory neither reads nor writes it.
+pub const STREAM_FILE: &str = "stream.url";
+
 /// A replication state: the sequence number of a stream's latest diff, or of one diff, and the time it covers
 /// changes up to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,9 +176,12 @@ pub struct Diff {
 ///
 /// From a server, every file is downloaded once into the cache, checked (a state file must parse and name its
 /// sequence, a diff must be complete gzip), written to a temporary file and renamed into place, so the cache only
-/// ever holds whole files and is never downloaded again. Only the latest state, `state.txt`, is fetched anew each time
-/// [`state`](Self::state) is called. Nothing past the server's latest state is downloaded, even if it exists. A cache
-/// can later be read as a local directory. A clone reads the same stream, sharing its cache and latest state.
+/// ever holds whole files, and a cached file is not downloaded again unless [`prune_before`](Self::prune_before)
+/// deleted it. Only the latest state, `state.txt`, is fetched anew each time [`state`](Self::state) is called. Nothing
+/// past the server's latest state is downloaded, even if it exists. A cache can later be read as a local directory. A
+/// clone reads the same stream, sharing its cache and latest state.
+///
+/// The cache directory records its stream in [`STREAM_FILE`], so that a directory is never used for two streams.
 #[derive(Clone)]
 pub struct Replication {
     source: Arc<Source>,
@@ -184,6 +193,8 @@ struct Source {
     remote: Option<Remote>,
     /// The latest sequence the server has published, as last read.
     published: Mutex<Option<u64>>,
+    /// Whether the cache directory is known to belong to the stream.
+    claimed: Mutex<bool>,
 }
 
 struct Remote {
@@ -222,6 +233,7 @@ impl Replication {
             dir,
             remote,
             published: Mutex::new(None),
+            claimed: Mutex::new(false),
         });
         Self { source, read_ahead }
     }
@@ -243,6 +255,49 @@ impl Replication {
     /// Whether the stream is read from a server, through the directory as a cache.
     pub(crate) fn is_remote(&self) -> bool {
         self.source.remote.is_some()
+    }
+
+    /// Deletes the cached diff and state files of the sequences before `sequence`, from a stream read from a server,
+    /// and returns how many files it deleted. The state file and diff of `sequence` itself, and every later one, stay,
+    /// as do `state.txt` and files that are not a diff or a state file. A stream read from a local directory is never
+    /// touched: those are the user's own files, and this returns 0.
+    ///
+    /// A server's cache otherwise grows with every diff, about 100 MB a day for the planet's minute diffs. A diff
+    /// that was deleted and is needed again is downloaded again, as any file missing from the cache is. Directories
+    /// left empty are removed.
+    ///
+    /// # Errors
+    /// If the cache cannot be read, or a file in it cannot be deleted.
+    pub fn prune_before(&self, sequence: u64) -> Result<u64> {
+        if !self.is_remote() {
+            return Ok(0);
+        }
+        let mut deleted = 0;
+        for (group, dir) in numbered_dirs(&self.source.dir)? {
+            if group.saturating_mul(1_000_000) >= sequence {
+                continue;
+            }
+            for (part, dir) in numbered_dirs(&dir)? {
+                if group * 1_000_000 + part * 1000 >= sequence {
+                    continue;
+                }
+                for file in fs::read_dir(&dir)? {
+                    let path = file?.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let relative = format!("{group:03}/{part:03}/{name}");
+                    let is_cached = name.ends_with(".osc.gz") || name.ends_with(".state.txt");
+                    if is_cached && path_sequence(&relative).is_some_and(|s| s < sequence) {
+                        fs::remove_file(&path)?;
+                        deleted += 1;
+                    }
+                }
+                // Fails when files that stay are in it, which is as it should be
+                drop(fs::remove_dir(&dir));
+            }
+            drop(fs::remove_dir(&dir));
+        }
+        debug!(before = sequence, deleted, "pruned the cache");
+        Ok(deleted)
     }
 
     /// The local directory: the source, or the cache.
@@ -330,6 +385,26 @@ impl Replication {
     }
 }
 
+/// The subdirectories of `dir` named by a number of three digits or more, as a replication stream's are, with their
+/// numbers.
+fn numbered_dirs(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let number = entry
+            .file_name()
+            .to_str()
+            .filter(|n| n.len() >= 3 && n.bytes().all(|d| d.is_ascii_digit()))
+            .and_then(|n| n.parse().ok());
+        if let Some(number) = number
+            && entry.file_type()?.is_dir()
+        {
+            found.push((number, entry.path()));
+        }
+    }
+    Ok(found)
+}
+
 fn spawn(f: impl FnOnce() + Send + 'static) -> Result<()> {
     thread::Builder::new()
         .name("osmflow-diffs".to_owned())
@@ -370,16 +445,56 @@ impl Source {
         (relative, path)
     }
 
+    /// Fails if the cache directory belongs to another stream, by its [`STREAM_FILE`]. With `adopt`, a directory
+    /// without the file gets it, naming this stream; a read leaves it alone, so that a wrong URL leaves no trace.
+    /// Does nothing for a local source, or once the file is known to be right.
+    fn claim_cache(&self, adopt: bool) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        let mut claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *claimed {
+            return Ok(());
+        }
+        let path = self.dir.join(STREAM_FILE);
+        match fs::read_to_string(&path) {
+            Ok(cached) if cached.trim() != remote.base => {
+                return Err(OscError::CacheOfOtherStream {
+                    dir: self.dir.clone(),
+                    cached: cached.trim().to_owned(),
+                    requested: remote.base.clone(),
+                });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !adopt {
+                    return Ok(());
+                }
+                write_atomic(&path, remote.base.as_bytes())?;
+            }
+            Err(source) => return Err(OscError::File { path, source }),
+        }
+        *claimed = true;
+        Ok(())
+    }
+
+    /// Writes a file of the cache, after recording the stream in the directory.
+    fn store(&self, path: &Path, data: &[u8]) -> Result<()> {
+        self.claim_cache(true)?;
+        write_atomic(path, data)
+    }
+
     fn latest(&self) -> Result<State> {
         let path = self.dir.join("state.txt");
         let Some(remote) = &self.remote else {
             debug!(path = %path.display(), "read");
             return State::read(&path);
         };
+        self.claim_cache(false)?;
         let (_, body, state) = remote
             .fetch_checked("state.txt", parse_state)
             .map_err(no_stream)?;
-        write_atomic(&path, &body)?;
+        self.store(&path, &body)?;
         *self
             .published
             .lock()
@@ -397,13 +512,14 @@ impl Source {
 
     /// The state file of diff `sequence`, which must name that sequence, whether it is downloaded, cached or local.
     fn state_file(&self, sequence: u64) -> Result<State> {
+        self.claim_cache(false)?;
         let (relative, path) = self.path(sequence, ".state.txt");
         let (origin, state) = match &self.remote {
             Some(remote) if !path.exists() => {
                 self.check_published(sequence)?;
                 let (url, body, state) = remote.fetch_checked(&relative, parse_state)?;
                 if state.sequence == sequence {
-                    write_atomic(&path, &body)?;
+                    self.store(&path, &body)?;
                 }
                 (url, state)
             }
@@ -413,13 +529,14 @@ impl Source {
     }
 
     fn diff_file(&self, sequence: u64) -> Result<PathBuf> {
+        self.claim_cache(false)?;
         let (relative, path) = self.path(sequence, ".osc.gz");
         if let Some(remote) = &self.remote
             && !path.exists()
         {
             self.check_published(sequence)?;
             let (_, body, ()) = remote.fetch_checked(&relative, check_gzip)?;
-            write_atomic(&path, &body)?;
+            self.store(&path, &body)?;
         }
         Ok(path)
     }

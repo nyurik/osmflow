@@ -1,22 +1,20 @@
 //! `osmflow sync`: OpenStreetMap data in PostgreSQL, imported from a PBF file and kept current from replication.
 
-use std::convert::Infallible;
-use std::fmt;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use osmflow::PbfReader;
 use osmflow::osc::Replication;
 use osmflow_sync::{
-    DbState, FileStamp, FollowOpts, ImportOpts, Mirror, Rebuild, Signal, Stop, StopReason,
-    SyncError, TableLayout, UpdateOpts,
+    DbState, FollowOpts, ImportOpts, Mirror, Signal, Status, Stop, StopReason, TableLayout,
+    UpdateOpts,
 };
 
-use crate::input::fetch;
+use crate::output::out;
 use crate::select::names;
+use crate::state::{Start, imported, position, stream};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -24,7 +22,7 @@ pub struct Args {
     command: Command,
 }
 
-/// Where the data is: the database and the directory of its files.
+/// Where the data is: the database and the directory of the state it follows.
 #[derive(Debug, clap::Args)]
 struct Place {
     /// The database: `postgresql://user@host/db`, or `host=… user=… dbname=…`. TLS is as its `sslmode` asks, as with
@@ -32,7 +30,8 @@ struct Place {
     /// certificate against the authorities in the PEM file `sslrootcert`.
     #[arg(long, env = "DATABASE_URL", value_name = "URL")]
     db: String,
-    /// The directory of the node file and the reverse index, beside the database.
+    /// The state's directory, with `nodes.cache` and `state.redb`: the files that give the database its node locations
+    /// and the ways through them.
     #[arg(long, env = "OSMFLOW_SYNC_DIR", value_name = "DIR")]
     dir: PathBuf,
 }
@@ -40,7 +39,7 @@ struct Place {
 /// Where diffs come from.
 #[derive(Debug, clap::Args)]
 struct Diffs {
-    /// Where to keep the downloaded diffs; `<dir>/replication` by default. A file there is never downloaded again.
+    /// Where to keep the downloaded diffs; `<dir>/replication` by default. A diff stays there until the batch it is in is applied, and is not downloaded again meanwhile.
     #[arg(long, value_name = "DIR")]
     cache: Option<PathBuf>,
     /// The most diffs applied in one transaction.
@@ -50,7 +49,7 @@ struct Diffs {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// Creates the database's osm schema from a PBF file, and the node file and reverse index beside it.
+    /// Creates the database's osm schema and the state's files from a PBF file, in one pass.
     ///
     /// The file must be sorted by type and ID, as published files are. A Geofabrik extract's header names its
     /// replication stream and sequence. For a planet file, give the stream: the sequence is found from the file's
@@ -63,16 +62,8 @@ enum Command {
         /// Drop an existing osm schema first.
         #[arg(long)]
         replace: bool,
-        /// The replication stream that continues the file, instead of the one its header names.
-        #[arg(long, value_name = "URL")]
-        replication: Option<String>,
-        /// The stream's sequence the file is up to, instead of the one its header gives or its timestamp finds; a
-        /// later one, which would skip changes, is an error.
-        #[arg(long, value_name = "SEQ")]
-        sequence: Option<u64>,
-        /// Where to keep the stream's state files read to find the sequence; `<dir>/replication` by default.
-        #[arg(long, value_name = "DIR")]
-        cache: Option<PathBuf>,
+        #[command(flatten)]
+        start: Start,
         /// Database connections to copy on at once; half the cores, up to 8, by default.
         #[arg(long, value_name = "N")]
         connections: Option<usize>,
@@ -90,7 +81,8 @@ enum Command {
     },
     /// Applies the replication diffs after the database's sequence, up to the latest.
     ///
-    /// Brings the node file and the reverse index up to the database first, if a crash left them behind.
+    /// Finishes first a batch that a crash or an error left half done. A state or a database that is not the other's,
+    /// as after an import of either again, is an error: import again.
     ///
     /// Stops before the next batch when `--max-runtime` has passed or on the first Ctrl+C, SIGTERM or SIGHUP,
     /// finishing the batch in progress; a second Ctrl+C stops at once, and the next update repairs what it left half done. The
@@ -114,24 +106,7 @@ enum Command {
         #[arg(long, value_parser = parse_duration, value_name = "TIME")]
         max_runtime: Option<Duration>,
     },
-    /// Makes the node file and the reverse index again, up to the database. The database is only read.
-    ///
-    /// Without --pbf, node locations come from the database: its ways' geometries and its tagged nodes, so an untagged
-    /// node in no way is left out, which matters only if a later edit adds it to a way. With it, from the PBF file,
-    /// such as a new download of the planet or the extract, then the diffs up to the database's sequence.
-    Rebuild {
-        #[command(flatten)]
-        place: Place,
-        /// The PBF file to take node locations from, at or before the database's sequence.
-        #[arg(long)]
-        pbf: Option<PathBuf>,
-        /// The stream's sequence the PBF file is up to, instead of the one its header gives.
-        #[arg(long, value_name = "SEQ", requires = "pbf")]
-        sequence: Option<u64>,
-        #[command(flatten)]
-        diffs: Diffs,
-    },
-    /// Shows the database's replication sequence and revision, and its files'.
+    /// Shows the database's replication sequence and revision, and the state's.
     Status {
         #[command(flatten)]
         place: Place,
@@ -144,37 +119,25 @@ pub fn run(args: &Args) -> Result<ExitCode> {
             place,
             pbf,
             replace,
-            replication,
-            sequence,
-            cache,
+            start,
             connections,
             tables,
         } => {
             let mut opts = ImportOpts {
                 replace: *replace,
-                replication_url: replication.clone(),
-                sequence: *sequence,
+                replication_url: start.replication.clone(),
+                sequence: start.sequence,
                 tables: *tables,
                 ..ImportOpts::default()
             };
             if let Some(n) = connections {
                 opts.connections = *n;
             }
-            let url = match replication {
-                Some(url) => Some(url.clone()),
-                None => PbfReader::open(pbf)?.header().replication_base_url.clone(),
-            };
-            let stream = url
-                .map(|url| stream(&url, place, cache.as_ref()))
-                .transpose()?;
+            let stream = start.stream(pbf, &place.dir)?;
             let s = mirror(place)
                 .import(pbf, stream.as_ref(), &opts)
                 .with_context(|| format!("importing {}", pbf.display()))?;
-            out(format_args!(
-                "imported {} nodes: {} tagged, {} ways, {} relations; {} reverse index pairs",
-                s.nodes, s.tagged_nodes, s.ways, s.relations, s.pairs
-            ))
-            .map(|()| ExitCode::SUCCESS)
+            imported([s.nodes, s.tagged_nodes, s.ways, s.relations]).map(|()| ExitCode::SUCCESS)
         }
         Command::Update {
             place,
@@ -184,50 +147,40 @@ pub fn run(args: &Args) -> Result<ExitCode> {
             wait,
             max_runtime,
         } => update(place, diffs, *until, *follow, *wait, *max_runtime),
-        Command::Rebuild {
-            place,
-            pbf,
-            sequence,
-            diffs,
-        } => {
-            let mirror = mirror(place);
-            let s = match pbf {
-                None => mirror.rebuild(&Rebuild::Database),
-                Some(path) => {
-                    let replication = replication(&mirror, place, diffs)?;
-                    let from = Rebuild::Pbf {
-                        path,
-                        sequence: *sequence,
-                        replication: &replication,
-                        max_diffs: diffs.max_diffs,
-                    };
-                    mirror.rebuild(&from)
-                }
-            }
-            .context("rebuilding")?;
-            out(format_args!(
-                "rebuilt the node file from {} nodes and {} diffs, and the reverse index with {} pairs",
-                s.nodes, s.diffs, s.pairs
-            ))
-            .map(|()| ExitCode::SUCCESS)
-        }
         Command::Status { place } => {
-            let s = mirror(place).status()?;
+            let Status { db, state } = mirror(place).status()?;
             let DbState {
+                id,
                 rev,
                 url,
                 sequence,
                 timestamp,
                 ..
-            } = &s.db;
+            } = db;
             let mut o = io::stdout().lock();
-            write!(o, "database      revision {rev}, sequence {sequence}")?;
-            if let Some(t) = timestamp {
-                write!(o, " at {t}")?;
-            }
-            writeln!(o, " of {}", url.as_deref().unwrap_or("no stream"))?;
-            writeln!(o, "node file     {}", file(&s.nodes, &s.db))?;
-            writeln!(o, "reverse index {}", file(&s.index, &s.db))?;
+            let line = position(
+                rev.cast_unsigned(),
+                sequence.cast_unsigned(),
+                timestamp,
+                url.as_deref(),
+            );
+            writeln!(o, "database  {line}")?;
+            let line = match state {
+                Err(e) => format!("unreadable: {e}"),
+                Ok(at) => {
+                    let line = position(at.revision, at.sequence, at.timestamp, at.url.as_deref());
+                    if at.id != id {
+                        format!("{line}, not the database's: import again")
+                    } else if at.revision == rev.cast_unsigned() {
+                        format!("{line}, up to date")
+                    } else {
+                        format!(
+                            "{line}, the database is not at its revision: the next update checks"
+                        )
+                    }
+                }
+            };
+            writeln!(o, "state     {line}")?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -253,21 +206,19 @@ fn update(
             once: false,
             stop,
         };
-        mirror
-            .open()?
-            .follow(&replication, &opts, |_, _| Ok::<(), Infallible>(()))
+        mirror.follow(&replication, &opts)
     } else {
         let opts = UpdateOpts {
             max_diffs: diffs.max_diffs,
             until,
             stop,
         };
-        mirror.update(&replication, &opts).map_err(Into::into)
+        mirror.update(&replication, &opts)
     }
     .context("updating")?;
     out(format_args!(
-        "applied {} diffs in {} batches: {} rows, {} ways moved by their nodes; now at sequence {}",
-        s.diffs, s.batches, s.rows, s.moved_ways, s.sequence
+        "applied {} diffs in {} batches: {} objects changed, {} ways moved by their nodes; now at sequence {}",
+        s.diffs, s.batches, s.objects, s.moved_ways, s.sequence
     ))?;
     if let Some(reason) = s.stopped {
         out(format_args!("stopped: {}", why(reason)))?;
@@ -279,13 +230,12 @@ fn update(
 fn tell(signal: Signal) {
     match signal {
         Signal::First => say(
-            "Stopping after the batch in progress, so that the database and its files stay consistent. Press \
+            "Stopping after the batch in progress, so that the database and the state stay consistent. Press \
              Ctrl+C again to stop right now: the batch in progress is then rolled back, and the next update \
-             repairs what it left half done.",
+             does it again.",
         ),
         Signal::Again => say(
-            "Stopping right now. The batch in progress was not committed; the next update does it again and \
-             repairs anything left half done.",
+            "Stopping right now. The batch in progress was not committed; the next update does it again.",
         ),
     }
 }
@@ -353,11 +303,6 @@ fn parse_duration(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total))
 }
 
-fn out(line: fmt::Arguments<'_>) -> Result<()> {
-    writeln!(io::stdout(), "{line}")?;
-    Ok(())
-}
-
 fn mirror(place: &Place) -> Mirror {
     Mirror::new(&place.db, &place.dir)
 }
@@ -368,33 +313,7 @@ fn replication(mirror: &Mirror, place: &Place, diffs: &Diffs) -> Result<Replicat
         .state()?
         .url
         .context("the database has no replication stream; import with --replication")?;
-    stream(&url, place, diffs.cache.as_ref())
-}
-
-/// The stream at `url`: a server read through `cache` (`<dir>/replication` by default), or a directory.
-fn stream(url: &str, place: &Place, cache: Option<&PathBuf>) -> Result<Replication> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        let cache = cache.map_or_else(|| place.dir.join("replication"), Clone::clone);
-        Ok(Replication::remote(url, cache, fetch(url)?))
-    } else {
-        Ok(Replication::local(Path::new(url)))
-    }
-}
-
-/// A file's line of the status.
-fn file(stamp: &Result<FileStamp, SyncError>, db: &DbState) -> String {
-    match stamp {
-        Err(e) => format!("unreadable: {e}"),
-        Ok(s) if s.id != Some(db.id) => {
-            format!("revision {}, not made for this database: rebuild it", s.rev)
-        }
-        Ok(s) if s.rev == db.rev => format!("revision {}, up to date", s.rev),
-        Ok(s) if s.rev < db.rev => format!(
-            "revision {}, behind: the next update brings it forward",
-            s.rev
-        ),
-        Ok(s) => format!("revision {}, ahead of the database: rebuild it", s.rev),
-    }
+    stream(&url, &place.dir, diffs.cache.as_deref())
 }
 
 #[cfg(test)]
@@ -402,7 +321,7 @@ mod tests {
     use std::{env, fs};
 
     use clap::Parser as _;
-    use osmflow_sync::NodeWay;
+    use osmflow_state::{NodeWay, State};
 
     use super::*;
 
@@ -437,7 +356,7 @@ mod tests {
     /// Every subcommand of `osmflow sync`, against the database `OSMFLOW_SYNC_TEST_DB` names (`just test-with-db`
     /// starts one), whose `osm` schema is replaced; without it, the test does nothing.
     #[test]
-    fn import_update_status_rebuild() {
+    fn import_update_status() {
         let Ok(url) = env::var("OSMFLOW_SYNC_TEST_DB") else {
             return;
         };
@@ -465,15 +384,12 @@ mod tests {
         let place = ["--db", &url, "--dir", files.to_str().unwrap()];
         let diffs = diffs.to_str().unwrap();
         let mirror = Mirror::new(&url, &files);
-        let at = |rev: i64| {
+        let at = |rev: u64| {
             let s = mirror.status().unwrap();
-            let stamp = FileStamp {
-                id: Some(s.db.id),
-                rev,
-            };
+            let state = s.state.unwrap();
             assert_eq!(
-                (s.db.rev, s.nodes.unwrap(), s.index.unwrap()),
-                (rev, stamp, stamp)
+                (s.db.rev.cast_unsigned(), s.db.id, state.revision),
+                (rev, state.id, rev)
             );
             s.db.sequence
         };
@@ -490,18 +406,15 @@ mod tests {
             assert_eq!(mirror.state().unwrap().tables.to_string(), tables);
             sync(&[&["update"], &place[..]].concat());
             assert_eq!(at(2), 1709, "{tables}");
+            let state = State::open(&files).unwrap();
+            let through = state.reader().unwrap().ways_through(&[NODE]).unwrap();
             let way = NodeWay {
                 node: NODE,
                 way: 178_300_745,
             };
-            let through = mirror.open().unwrap().ways_through(&[NODE]).unwrap();
             assert!(through.contains(&way), "{through:?}");
+            drop(state);
             sync(&[&["status"], &place[..]].concat());
-            for from in [&[][..], &["--pbf", PBF][..]] {
-                fs::remove_file(mirror.index_path()).unwrap();
-                sync(&[&["rebuild"], &place[..], from].concat());
-                assert_eq!(at(2), 1709, "{tables} {from:?}");
-            }
         }
     }
 

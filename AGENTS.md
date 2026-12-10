@@ -17,8 +17,10 @@ coding agents alike. How the library works is in [`crates/osmflow/docs/design.md
 | `crates/osmflow/docs/` | How the library works: `design.md`, `pbf.md`, `osc.md`, `nodes.md` |
 | `crates/osmflow/fixtures/` | Test files from other projects, one directory per source with a README and its license; `generated/` is written by `tests/generated.rs` (`OSMFLOW_REGENERATE=1` rewrites it) |
 | `crates/osmflow/tests/`, `benches/` | Integration tests, with snapshots in `tests/snapshots/`; benchmarks of osmChange parsing and the node stores |
-| `crates/osmflow-sync` | OSM data in PostgreSQL, kept current from replication: the `osm` schema (`src/schema.sql`), the import, updates, and the node file and reverse index beside the database |
-| `crates/osmflow-cli` | The `osmflow` command: `dump`, `stats`, `seq` and `sync` |
+| `crates/osmflow-state` | A complete current copy of OSM topology in local files (`nodes.cache`, `state.redb`): filled from a PBF file, kept current from replication, each batch handed to a `Sink` |
+| `crates/osmflow-testkit` | Not published: the writers of the test files that osmflow's and osmflow-state's tests read, as protobuf messages, PBF files and replication stream files |
+| `crates/osmflow-sync` | OSM data in PostgreSQL, kept current from replication: the `osm` schema (`src/schema.sql`), the import and the `PgSink`, which `osmflow-state` hands each batch of changes to |
+| `crates/osmflow-cli` | The `osmflow` command: `dump`, `stats`, `seq`, `state` and `sync` |
 | `benches/` | One package per PBF reader, to compare osmflow with other crates, and `nodes`, which times the node stores on real files; see `benches/README.md` |
 | `.github/workflows/ci.yml` | Tests, MSRV, coverage, release-plz, and the release binaries |
 | `tmp/` | Ignored by git: scratch files and measurements |

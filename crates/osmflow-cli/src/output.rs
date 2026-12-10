@@ -6,6 +6,16 @@ use std::io::{self, Write};
 
 use osmflow::{GroupKind, Timestamp};
 
+/// Writes a line to the standard output, which a closed pipe makes an error.
+///
+/// # Errors
+/// If standard output cannot be written to.
+#[cfg(feature = "state")]
+pub fn out(line: fmt::Arguments<'_>) -> anyhow::Result<()> {
+    writeln!(io::stdout(), "{line}")?;
+    Ok(())
+}
+
 /// How `stats` and `seq` write what they find.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum SummaryFormat {

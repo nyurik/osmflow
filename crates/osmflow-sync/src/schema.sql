@@ -4,11 +4,11 @@ CREATE SCHEMA osm;
 
 -- One row: where the database is in its replication stream.
 CREATE TABLE osm.state (
-    -- A random number shared with the node file and the reverse index, which must match it
+    -- The identity of the state this database follows, made by its import: the state refuses a database with another
     id        int8        NOT NULL,
     -- The format of this schema
     version   int4        NOT NULL,
-    -- The last batch applied; the import is revision 1
+    -- The state's revision of the last batch applied; the import is revision 1
     rev       int4        NOT NULL,
     -- The replication stream's base URL, and the last sequence applied from it
     url       text,
@@ -30,7 +30,7 @@ CREATE TABLE osm.batches (
     relations      int8        NOT NULL
 );
 
--- Tagged nodes. Untagged nodes are only in the node file.
+-- Tagged nodes. Untagged nodes are only in the state's node file.
 CREATE TABLE {nodes} (
     id        int8  NOT NULL,
     changeset int8,

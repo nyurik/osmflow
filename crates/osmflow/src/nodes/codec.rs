@@ -11,6 +11,7 @@
 use bytemuck::zeroed_slice_box;
 
 use crate::Location;
+use crate::varint::{self, unzigzag, zigzag};
 
 pub(crate) const BLOCK_SHIFT: u32 = 6;
 pub(crate) const BLOCK_LEN: usize = 1 << BLOCK_SHIFT;
@@ -148,45 +149,21 @@ pub(crate) fn set_page_crc(page: &mut [u8]) {
     page[CRC_AT..CRC_AT + 4].copy_from_slice(&crc.to_le_bytes());
 }
 
-pub(crate) fn zigzag(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)).cast_unsigned()
-}
-
-#[inline]
-pub(crate) fn unzigzag(v: u64) -> i64 {
-    (v >> 1).cast_signed() ^ -((v & 1).cast_signed())
-}
-
 pub(crate) fn bit_width(v: u64) -> u32 {
     64 - v.leading_zeros()
 }
 
-pub(crate) fn varint_len(v: u64) -> usize {
-    bit_width(v).max(1).div_ceil(7) as usize
-}
+/// A page whose bytes cannot be decoded: a number in it is cut off or too long. Only [`PagedStore::open_and_fix`]
+/// checks a page's CRC, so a store opened as it is can meet one, as after a disk error.
+///
+/// [`PagedStore::open_and_fix`]: super::PagedStore
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Damaged;
 
-#[expect(clippy::cast_possible_truncation)]
-pub(crate) fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
+/// The number at `b[*pos..]`.
 #[inline]
-pub(crate) fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
-    let mut v = 0_u64;
-    let mut shift = 0;
-    loop {
-        let byte = b[*pos];
-        *pos += 1;
-        v |= u64::from(byte & 0x7f) << shift;
-        if byte < 0x80 {
-            return v;
-        }
-        shift += 7;
-    }
+pub(crate) fn read_varint(b: &[u8], pos: &mut usize) -> Result<u64, Damaged> {
+    varint::read(b, pos).ok_or(Damaged)
 }
 
 /// Reads `width` bits (at most 57) starting at bit `bit` of `b`.
@@ -236,13 +213,15 @@ pub(crate) fn step(from: Location, to: Location) -> (u64, u64) {
     )
 }
 
-#[expect(clippy::cast_possible_truncation)]
 #[inline]
-pub(crate) fn apply(from: Location, (dlat, dlon): (u64, u64)) -> Location {
-    Location::new(
-        (i64::from(from.lat) + unzigzag(dlat)) as i32,
-        (i64::from(from.lon) + unzigzag(dlon)) as i32,
-    )
+pub(crate) fn apply(from: Location, (dlat, dlon): (u64, u64)) -> Result<Location, Damaged> {
+    let step = |from: i32, d: u64| {
+        i64::from(from)
+            .checked_add(unzigzag(d))
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or(Damaged)
+    };
+    Ok(Location::new(step(from.lat, dlat)?, step(from.lon, dlon)?))
 }
 
 /// The start and length of `mask`'s bits, if they are one run shorter than a block
@@ -275,15 +254,15 @@ pub(crate) fn pack_block(
 ) {
     out.extend_from_slice(&detached[..steps]);
     let (dlat, dlon) = step(base, first);
-    write_varint(out, dlat);
-    write_varint(out, dlon);
+    varint::write(out, dlat);
+    varint::write(out, dlon);
     out.extend_from_slice(&detached[steps..]);
 }
 
 /// The size of a block from [`encode_detached`] in a page whose base location is `base`.
 pub(crate) fn packed_len(detached_len: usize, first: Location, base: Location) -> usize {
     let (dlat, dlon) = step(base, first);
-    detached_len + varint_len(dlat) + varint_len(dlon)
+    detached_len + varint::len(dlat) + varint::len(dlon)
 }
 
 /// Encodes the kind and mask, the first location's step if given, and the other steps. Returns
@@ -301,7 +280,7 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
     });
     let varint: usize = steps
         .iter()
-        .map(|&(dlat, dlon)| varint_len(dlat) + varint_len(dlon))
+        .map(|&(dlat, dlon)| varint::len(dlat) + varint::len(dlon))
         .sum();
     let packed = 2 + ((wlat + wlon) as usize * n).div_ceil(8);
     let codec = if 8 * n <= varint.min(packed) {
@@ -324,8 +303,8 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
     }
     let head = out.len() - start;
     if let Some((dlat, dlon)) = first {
-        write_varint(out, dlat);
-        write_varint(out, dlon);
+        varint::write(out, dlat);
+        varint::write(out, dlon);
     }
     match codec {
         CODEC_RAW => {
@@ -336,8 +315,8 @@ fn encode_parts(out: &mut Vec<u8>, b: &Block, first: Option<(u64, u64)>) -> usiz
         }
         CODEC_VARINT => {
             for &(dlat, dlon) in &*steps {
-                write_varint(out, dlat);
-                write_varint(out, dlon);
+                varint::write(out, dlat);
+                varint::write(out, dlon);
             }
         }
         _ => {
@@ -372,43 +351,73 @@ pub(crate) struct Head {
 
 /// The header of block `num`, if `page` has it
 #[inline]
-pub(crate) fn find_in_page(page: &[u8], num: u64) -> Option<Head> {
+pub(crate) fn find_in_page(page: &[u8], num: u64) -> Result<Option<Head>, Damaged> {
     let h = page_header(page);
-    let rel = u32::try_from(num.checked_sub(h.first_block)?).ok()?;
-    let table = page[PAGE_HEADER..PAGE_HEADER + ENTRY * h.n_blocks]
+    let Some(rel) = num
+        .checked_sub(h.first_block)
+        .and_then(|r| u32::try_from(r).ok())
+    else {
+        return Ok(None);
+    };
+    let table = page
+        .get(PAGE_HEADER..PAGE_HEADER + ENTRY * h.n_blocks)
+        .ok_or(Damaged)?
         .as_chunks::<ENTRY>()
         .0;
-    let i = table
-        .binary_search_by_key(&rel, |e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]))
-        .ok()?;
-    Some(read_block(page, &h, i))
+    let found = table.binary_search_by_key(&rel, |e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
+    found.ok().map(|i| read_block(page, &h, i)).transpose()
 }
 
 /// The header of block `i` of a page
 #[inline]
-pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Head {
+pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Result<Head, Damaged> {
+    let table_end = PAGE_HEADER + ENTRY * h.n_blocks;
+    if i >= h.n_blocks || table_end > page.len() {
+        return Err(Damaged);
+    }
     let pos = if i == 0 {
-        PAGE_HEADER + ENTRY * h.n_blocks
+        table_end
     } else {
         entry(page, i - 1).1
     };
-    let kind = page[pos];
+    let kind = *page.get(pos).ok_or(Damaged)?;
     let (mask, mask_len) = match kind & 3 {
         MASK_FULL => (u64::MAX, 0),
-        MASK_RUN => (((1_u64 << page[pos + 2]) - 1) << page[pos + 1], 2),
-        _ => (u64_at(page, pos + 1), 8),
+        MASK_RUN => {
+            let [start, count] = *page
+                .get(pos + 1..pos + 3)
+                .ok_or(Damaged)?
+                .first_chunk()
+                .ok_or(Damaged)?;
+            let run = 1_u64.checked_shl(count.into()).ok_or(Damaged)? - 1;
+            (run.checked_shl(start.into()).ok_or(Damaged)?, 2)
+        }
+        _ => (u64_in(page, pos + 1)?, 8),
     };
+    // a block has at least its first node
+    if mask == 0 {
+        return Err(Damaged);
+    }
     let mut pos = pos + 1 + mask_len;
-    let dlat = read_varint(page, &mut pos);
-    let dlon = read_varint(page, &mut pos);
-    Head {
-        num: h.first_block + u64::from(entry(page, i).0),
+    let dlat = read_varint(page, &mut pos)?;
+    let dlon = read_varint(page, &mut pos)?;
+    Ok(Head {
+        num: h
+            .first_block
+            .checked_add(u64::from(entry(page, i).0))
+            .ok_or(Damaged)?,
         mask,
         mask_kind: kind & 3,
         codec: kind >> 2,
-        first: apply(h.base, (dlat, dlon)),
+        first: apply(h.base, (dlat, dlon))?,
         steps: pos,
-    }
+    })
+}
+
+/// The number at `b[at..]`, if `b` is long enough.
+fn u64_in(b: &[u8], at: usize) -> Result<u64, Damaged> {
+    let bytes = b.get(at..at + 8).ok_or(Damaged)?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| Damaged)?))
 }
 
 impl Head {
@@ -419,73 +428,100 @@ impl Head {
 
     /// The location of the block's `rank`-th present node.
     #[inline]
-    pub(crate) fn location(&self, page: &[u8], rank: usize) -> Location {
+    pub(crate) fn location(&self, page: &[u8], rank: usize) -> Result<Location, Damaged> {
         if self.codec == CODEC_RAW && rank > 0 {
-            return raw_location(&page[self.steps..], rank);
+            return raw_location(page.get(self.steps..).ok_or(Damaged)?, rank);
         }
         let mut out = self.first;
-        self.decode(page, rank + 1, |_, loc| out = loc);
-        out
+        self.decode(page, rank + 1, |_, loc| out = loc)?;
+        Ok(out)
     }
 
     /// Decodes the locations of the block's present nodes into the start of `locs`.
     #[inline]
-    pub(crate) fn decode_into(&self, page: &[u8], locs: &mut [Location; BLOCK_LEN]) {
+    pub(crate) fn decode_into(
+        &self,
+        page: &[u8],
+        locs: &mut [Location; BLOCK_LEN],
+    ) -> Result<(), Damaged> {
         locs[0] = self.first;
-        self.decode(page, self.len(), |r, loc| locs[r] = loc);
+        self.decode(page, self.len(), |r, loc| locs[r] = loc)
     }
 
     /// Calls `f` with the rank and location of each present node from rank 1 to below `end`.
     #[inline]
-    pub(crate) fn decode(&self, page: &[u8], end: usize, mut f: impl FnMut(usize, Location)) {
-        let p = &page[self.steps..];
+    pub(crate) fn decode(
+        &self,
+        page: &[u8],
+        end: usize,
+        mut f: impl FnMut(usize, Location),
+    ) -> Result<(), Damaged> {
+        let p = page.get(self.steps..).ok_or(Damaged)?;
         let mut loc = self.first;
         match self.codec {
-            CODEC_RAW => (1..end).for_each(|r| f(r, raw_location(p, r))),
+            CODEC_RAW => {
+                for r in 1..end {
+                    f(r, raw_location(p, r)?);
+                }
+            }
             CODEC_VARINT => {
                 let mut pos = 0;
                 for r in 1..end {
-                    let dlat = read_varint(p, &mut pos);
-                    loc = apply(loc, (dlat, read_varint(p, &mut pos)));
+                    let dlat = read_varint(p, &mut pos)?;
+                    loc = apply(loc, (dlat, read_varint(p, &mut pos)?))?;
                     f(r, loc);
                 }
             }
             _ => {
-                let (wlat, wlon) = (usize::from(p[0]), usize::from(p[1]));
+                let [wlat, wlon, bits @ ..] = p else {
+                    return Err(Damaged);
+                };
+                let (wlat, wlon) = (usize::from(*wlat), usize::from(*wlon));
+                // `read_bits` reads at most 57 bits
+                if wlat > 57 || wlon > 57 {
+                    return Err(Damaged);
+                }
                 // the bits run on to the end of the page, so most reads need no bounds care
-                let (bits, lon_start) = (&p[2..], (self.len() - 1) * wlat);
+                let lon_start = (self.len() - 1) * wlat;
                 for r in 1..end {
                     let i = r - 1;
                     let dlat = read_bits(bits, i * wlat, wlat);
-                    loc = apply(loc, (dlat, read_bits(bits, lon_start + i * wlon, wlon)));
+                    loc = apply(loc, (dlat, read_bits(bits, lon_start + i * wlon, wlon)))?;
                     f(r, loc);
                 }
             }
         }
+        Ok(())
     }
 }
 
 /// The plain location of rank `rank`, from a block's steps
 #[inline]
-pub(crate) fn raw_location(steps: &[u8], rank: usize) -> Location {
-    Location::new(i32_at(steps, 8 * rank - 8), i32_at(steps, 8 * rank - 4))
+pub(crate) fn raw_location(steps: &[u8], rank: usize) -> Result<Location, Damaged> {
+    let at = 8 * rank - 8;
+    let bytes = steps.get(at..at + 8).ok_or(Damaged)?;
+    let (lat, lon) = bytes.split_at(4);
+    Ok(Location::new(
+        i32::from_le_bytes(lat.try_into().map_err(|_| Damaged)?),
+        i32::from_le_bytes(lon.try_into().map_err(|_| Damaged)?),
+    ))
 }
 
-pub(crate) fn decode_page(page: &[u8]) -> (u64, Vec<Block>) {
+pub(crate) fn decode_page(page: &[u8]) -> Result<(u64, Vec<Block>), Damaged> {
     let h = page_header(page);
     let blocks = (0..h.n_blocks)
         .map(|i| {
-            let head = read_block(page, &h, i);
+            let head = read_block(page, &h, i)?;
             let mut locs = [Location::default(); BLOCK_LEN];
-            head.decode_into(page, &mut locs);
-            Block {
+            head.decode_into(page, &mut locs)?;
+            Ok(Block {
                 num: head.num,
                 mask: head.mask,
                 locs: locs[..head.len()].to_vec(),
-            }
+            })
         })
-        .collect();
-    (h.first_block, blocks)
+        .collect::<Result<_, Damaged>>()?;
+    Ok((h.first_block, blocks))
 }
 
 /// Encodes a page; its blocks must be within `u32::MAX` of `first_block`, as node IDs up to

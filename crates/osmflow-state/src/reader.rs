@@ -1,0 +1,330 @@
+//! Reading the state.
+
+use std::ops::{Bound, RangeBounds, RangeInclusive};
+
+use osmflow::nodes::prelude::*;
+use osmflow::nodes::{PagedReader, PagedStore};
+use osmflow::{Location, MemberType};
+
+use crate::blocks::{Blocks, Codec, ReadSnapshot, Scan, Snapshot};
+use crate::pairs::PairIndex;
+use crate::records::{
+    NodeRecord, Record, Records, RelationRecord, WayRecord, kind_number, kind_of_key, member_key,
+};
+use crate::{DamageError, StateStoreError};
+
+pub(crate) const WAYS: Blocks<Records> = Blocks::new("ways");
+pub(crate) const RELATIONS: Blocks<Records> = Blocks::new("relations");
+pub(crate) const NODES: Blocks<Records> = Blocks::new("tagged_nodes");
+pub(crate) const NODE_WAYS: PairIndex = PairIndex::new("node_ways");
+const MEMBER_RELATIONS_TABLE: &str = "member_relations";
+pub(crate) const MEMBER_RELATIONS: PairIndex = PairIndex::new(MEMBER_RELATIONS_TABLE);
+
+/// What a [`Reader`] reads: a snapshot of the committed state, or the transaction of a batch being applied, with its
+/// changes.
+pub(crate) enum Snap<'a> {
+    Read(Box<ReadSnapshot>),
+    Write(&'a (dyn Snapshot + Sync)),
+}
+
+impl Snapshot for Snap<'_> {
+    fn blocks(
+        &self,
+        table: &'static str,
+        keys: &[u64],
+    ) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+        match self {
+            Self::Read(t) => t.blocks(table, keys),
+            Self::Write(t) => t.blocks(table, keys),
+        }
+    }
+
+    fn next_block(
+        &self,
+        table: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        match self {
+            Self::Read(t) => t.next_block(table, keys),
+            Self::Write(t) => t.next_block(table, keys),
+        }
+    }
+}
+
+/// A way through a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeWay {
+    /// The node's ID.
+    pub node: i64,
+    /// The way's ID.
+    pub way: i64,
+}
+
+/// A relation that has an object as a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberRelation {
+    /// The member's type.
+    pub kind: MemberType,
+    /// The member's ID.
+    pub member: i64,
+    /// The relation's ID.
+    pub relation: i64,
+}
+
+/// One snapshot of the state: node locations, ways, relations and tagged nodes, and which ways go through a node and
+/// which relations have a member. It does not change while it is held, from [`State::reader`](crate::State::reader),
+/// or while a sink reads it in [`Sink::apply`](crate::Sink::apply), where it is the state after the batch.
+///
+/// A reader is `Sync` and every lookup takes `&self`, so threads may share one, as a sink's parallel passes do. Object
+/// IDs are `i64` as in the data; negative IDs, which only editors' files have, are not kept, and finding them is
+/// not an error: they are missing. Lookups take IDs in any order and with repeats, and give the objects found, in ID
+/// order.
+///
+/// The state's files are locked: only one process opens a state at a time.
+pub struct Reader<'a> {
+    pub(crate) store: &'a PagedStore,
+    pub(crate) snapshot: Snap<'a>,
+    pub(crate) tags: bool,
+}
+
+/// Reads node locations for one thread, from [`Reader::node_reader`]. It keeps the blocks it read decoded, so it is
+/// faster than [`Reader::locations`] for many lookups, such as a batch's ways; it has the same contract, and checks
+/// the node file's pages once per call.
+pub struct LocationReader<'a> {
+    store: &'a PagedStore,
+    reader: PagedReader<'a>,
+}
+
+impl LocationReader<'_> {
+    /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
+    /// is not in the file.
+    ///
+    /// # Errors
+    /// [`StateStoreError::Nodes`] naming the page, if a page a lookup needed cannot be decoded, as
+    /// [`Reader::location`] does. `found` is then not to be used.
+    pub fn locations(
+        &mut self,
+        ids: &[i64],
+        found: &mut Vec<Option<Location>>,
+    ) -> Result<(), StateStoreError> {
+        found.clear();
+        found.extend(ids.iter().map(|&id| {
+            let id = u64::try_from(id).ok()?;
+            self.reader.get(id)
+        }));
+        Ok(self.store.check()?)
+    }
+}
+
+/// The IDs of `range` that can be kept: not below 0. Empty if none are.
+fn ids(range: impl RangeBounds<i64>) -> RangeInclusive<u64> {
+    const NONE: RangeInclusive<u64> = RangeInclusive::new(1, 0);
+    let start = match range.start_bound() {
+        Bound::Included(&s) => s.max(0),
+        Bound::Excluded(&s) => s.saturating_add(1).max(0),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&e) => Some(e),
+        Bound::Excluded(&e) => e.checked_sub(1),
+        Bound::Unbounded => Some(i64::MAX),
+    };
+    match end.and_then(|e| u64::try_from(e).ok()) {
+        Some(end) if start <= end.cast_signed() => start.cast_unsigned()..=end,
+        _ => NONE,
+    }
+}
+
+fn keys(ids: &[i64]) -> impl Iterator<Item = u64> + '_ {
+    ids.iter().filter_map(|&id| u64::try_from(id).ok())
+}
+
+impl Reader<'_> {
+    /// Whether the state keeps tags and metadata, which its options say. Without them, [`WayRecord::details`] and
+    /// [`RelationRecord::details`] are none and there are no tagged nodes.
+    #[must_use]
+    pub fn tags(&self) -> bool {
+        self.tags
+    }
+
+    /// A reader of node locations for one thread, faster than [`locations`](Self::locations) for many lookups, as
+    /// a way's nodes are mostly in a few blocks.
+    #[must_use]
+    pub fn node_reader(&self) -> LocationReader<'_> {
+        LocationReader {
+            store: self.store,
+            reader: self.store.reader(),
+        }
+    }
+
+    /// The location of node `id`, none if it is not in the file.
+    ///
+    /// # Errors
+    /// [`StateStoreError::Nodes`] naming the page, if a page the lookup needed cannot be decoded, which would
+    /// otherwise read as a missing node.
+    pub fn location(&self, id: i64) -> Result<Option<Location>, StateStoreError> {
+        let found = u64::try_from(id).ok().and_then(|id| self.store.get(id));
+        self.store.check()?;
+        Ok(found)
+    }
+
+    /// The locations of the nodes `ids`, in the same order: none for a node that is not in the file.
+    ///
+    /// # Errors
+    /// As [`location`](Self::location): a lookup never gives a damaged page's nodes as missing.
+    pub fn locations(&self, ids: &[i64]) -> Result<Vec<Option<Location>>, StateStoreError> {
+        let mut found = Vec::with_capacity(ids.len());
+        self.node_reader().locations(ids, &mut found)?;
+        Ok(found)
+    }
+
+    /// The ways `ids`, which exist.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read.
+    pub fn ways(&self, ids: &[i64]) -> Result<Vec<WayRecord>, StateStoreError> {
+        decode_all(
+            "ways",
+            &WAYS.lookup(&self.snapshot, keys(ids))?,
+            WayRecord::decode,
+        )
+    }
+
+    /// The relations `ids`, which exist.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read.
+    pub fn relations(&self, ids: &[i64]) -> Result<Vec<RelationRecord>, StateStoreError> {
+        decode_all(
+            "relations",
+            &RELATIONS.lookup(&self.snapshot, keys(ids))?,
+            RelationRecord::decode,
+        )
+    }
+
+    /// The tags and metadata of the nodes `ids` that have tags; none at all when the state does not keep them.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read.
+    pub fn tagged_nodes(&self, ids: &[i64]) -> Result<Vec<NodeRecord>, StateStoreError> {
+        decode_all(
+            "tagged_nodes",
+            &NODES.lookup(&self.snapshot, keys(ids))?,
+            NodeRecord::decode,
+        )
+    }
+
+    /// The ways with IDs in `range`, in ID order, read as the iterator goes: a full scan can be cut into ranges for
+    /// threads.
+    pub fn ways_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl Iterator<Item = Result<WayRecord, StateStoreError>> + '_ {
+        scan(
+            "ways",
+            WAYS.scan(&self.snapshot, ids(range)),
+            WayRecord::decode,
+        )
+    }
+
+    /// The relations with IDs in `range`, in ID order, as [`ways_in`](Self::ways_in) reads.
+    pub fn relations_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl Iterator<Item = Result<RelationRecord, StateStoreError>> + '_ {
+        scan(
+            "relations",
+            RELATIONS.scan(&self.snapshot, ids(range)),
+            RelationRecord::decode,
+        )
+    }
+
+    /// The tagged nodes with IDs in `range`, in ID order, as [`ways_in`](Self::ways_in) reads.
+    pub fn tagged_nodes_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl Iterator<Item = Result<NodeRecord, StateStoreError>> + '_ {
+        scan(
+            "tagged_nodes",
+            NODES.scan(&self.snapshot, ids(range)),
+            NodeRecord::decode,
+        )
+    }
+
+    /// The ways through the nodes `nodes`, as (node, way) pairs sorted by node and way, each once.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read.
+    pub fn ways_through(&self, nodes: &[i64]) -> Result<Vec<NodeWay>, StateStoreError> {
+        Ok(NODE_WAYS
+            .lookup(&self.snapshot, keys(nodes))?
+            .into_iter()
+            .map(|(node, way)| NodeWay {
+                node: node.cast_signed(),
+                way: way.cast_signed(),
+            })
+            .collect())
+    }
+
+    /// The relations that have the objects `members` as members, sorted by member type, member and relation, each
+    /// once. A relation that has an object in several roles is listed once for it.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read.
+    pub fn relations_with(
+        &self,
+        members: &[(MemberType, i64)],
+    ) -> Result<Vec<MemberRelation>, StateStoreError> {
+        let wanted = members
+            .iter()
+            .filter_map(|&(kind, id)| Some(member_key(kind, u64::try_from(id).ok()?)));
+        let mut found = MEMBER_RELATIONS
+            .lookup(&self.snapshot, wanted)?
+            .into_iter()
+            .map(|(key, relation)| {
+                Ok(MemberRelation {
+                    kind: kind_of_key(key).ok_or(DamageError::Table {
+                        table: MEMBER_RELATIONS_TABLE,
+                        key,
+                    })?,
+                    member: (key >> 2).cast_signed(),
+                    relation: relation.cast_signed(),
+                })
+            })
+            .collect::<Result<Vec<_>, StateStoreError>>()?;
+        found.sort_by_key(|m| (kind_number(m.kind), m.member, m.relation));
+        Ok(found)
+    }
+}
+
+/// What `decode` makes of a record; a record it cannot read is a damaged entry of `table`.
+fn decoded<T>(
+    table: &'static str,
+    record: &Record,
+    decode: fn(&Record) -> Option<T>,
+) -> Result<T, StateStoreError> {
+    decode(record).ok_or_else(|| {
+        DamageError::Table {
+            table,
+            key: record.id,
+        }
+        .into()
+    })
+}
+
+fn decode_all<T>(
+    table: &'static str,
+    records: &[Record],
+    decode: fn(&Record) -> Option<T>,
+) -> Result<Vec<T>, StateStoreError> {
+    records.iter().map(|r| decoded(table, r, decode)).collect()
+}
+
+/// A scan of records as objects, with its errors as the state's.
+fn scan<S: Snapshot, C: Codec<Item = Record>, T>(
+    table: &'static str,
+    scan: Scan<'_, S, C>,
+    decode: fn(&Record) -> Option<T>,
+) -> impl Iterator<Item = Result<T, StateStoreError>> {
+    scan.map(move |r| decoded(table, &r?, decode))
+}

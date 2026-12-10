@@ -1,0 +1,35 @@
+[package]
+name = "osmflow-state"
+version = "0.1.0"
+description = "A complete current copy of OpenStreetMap's topology in local files, filled from a PBF file and kept current from replication diffs"
+authors.workspace = true
+# The crate's own directory, ending in `/`: Dependabot then shows this crate's CHANGELOG.md in its PRs
+repository = "https://github.com/nyurik/osmflow/tree/main/crates/osmflow-state/"
+edition.workspace = true
+license.workspace = true
+keywords = ["osm", "openstreetmap", "replication", "redb"]
+categories = ["science::geo", "database"]
+readme = "README.md"
+rust-version.workspace = true
+
+[features]
+# `Stop::on_signals`: Ctrl+C, SIGTERM and SIGHUP asking an update to stop
+signals = ["dep:ctrlc"]
+# `osmflow::osc::Replication::http`: reading replication streams from servers, for callers that depend only on this crate
+http = ["osmflow/http"]
+
+[dependencies]
+crossbeam-channel.workspace = true
+ctrlc = { workspace = true, optional = true }
+osmflow = { workspace = true, features = ["geometry", "osc"] }
+rayon.workspace = true
+redb.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+osmflow-testkit.workspace = true
+
+[lints]
+workspace = true

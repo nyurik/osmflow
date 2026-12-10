@@ -66,6 +66,7 @@ criterion.workspace = true
 # `Validation`, to check that the areas of multipolygon relations are valid
 geo.workspace = true
 insta.workspace = true
+osmflow-testkit.workspace = true
 osmpbf.workspace = true
 osmpbfreader.workspace = true
 rand.workspace = true

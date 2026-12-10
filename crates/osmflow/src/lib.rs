@@ -54,6 +54,7 @@ mod reader;
 #[cfg(all(feature = "pbf", feature = "nodes"))]
 mod resolve;
 mod time;
+pub mod varint;
 
 /// The `rayon` that [`PbfReader::with_pool`] takes a pool of.
 #[cfg(feature = "pbf")]
