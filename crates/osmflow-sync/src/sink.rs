@@ -50,6 +50,8 @@ impl Sink for PgSink {
         let t = Instant::now();
         let rev = i32::try_from(batch.revision)
             .map_err(|_| SyncError::RevisionsUsedUp(batch.revision))?;
+        // A commit whose acknowledgement is lost still recovers: the database's revision is the state's journal's, so
+        // `Sink::applied` says the batch is there and the state does not send it again
         let plan = plan(batch, self.tables, rev)?;
         let planned = t.elapsed();
         write(&mut self.client, batch, &plan, self.tables, rev)?;

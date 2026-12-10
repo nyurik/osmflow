@@ -132,8 +132,19 @@ whose tags alone changed counts, though its geometry did not.
 Only one process opens a state at a time: `redb` and the node file lock their files. Inside the process, `Reader` is
 `Sync` and every lookup takes `&self`, so threads may share one, a sink's `apply` included. The `redb` reads of the
 reader inside `apply` take turns, as `redb` opens a table in a write transaction once; node location lookups do not.
-`Reader::ways_in`, `relations_in` and `tagged_nodes_in` scan an ID range, so a pass over everything can be split
-between threads.
+`Reader::ways_in`, `relations_in`, `tagged_nodes_in` and `relations_with` are specified surface for library users, who
+read a state that is not being updated: the first three scan an ID range, so a pass over everything can be split
+between threads, and the last finds the relations that have members.
+
+### Damaged node pages
+
+A read of `nodes.cache` does not check a page's CRC, so a page that a disk error damaged is found when it is
+decoded. A read of one is never a missing node: `Reader::location`, `Reader::locations` and
+`LocationReader::locations` return an error, `StateStoreError::Nodes`, that names the page. A sink passes it on from
+`apply` with `?`, so the batch is not committed. The state also checks the file before it journals a batch, and after
+`apply` returns, which fails a batch whose sink read a damaged page and went on; but what a sink committed itself, by
+ignoring that error, is not the state's to undo, and a new process, which knows nothing of the page, sends the batch
+again to a sink that says it has it. A sink must not ignore the error.
 
 ## Filling a state
 
@@ -147,6 +158,10 @@ The replication position of an import, from the file's header or found from its 
 `replication_start`. `StateBuilder::id` is the identity the state will have, which a sink that follows it stores with
 the revision. A lost, damaged or mismatched state is not rebuilt from anything: it is imported again, and so is a sink
 that followed it.
+
+A state made by `osmflow state import` is kept current through the library: a program opens it with `State::open` and
+runs `update` or `follow` with a sink, which can be as small as the one above. The command imports and shows the state
+(`osmflow state status`) but applies no diffs, since nothing is kept current by it but a sink.
 
 ## Features
 

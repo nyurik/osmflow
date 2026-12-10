@@ -28,6 +28,9 @@ pub trait Sink {
     /// after this returns: an error stops the update, the state keeps its place before the batch, and the next update
     /// sends the batch again.
     ///
+    /// A read of [`Batch::reader`] that fails, as one of a damaged node page does, must fail this: a sink that
+    /// commits after ignoring it has a batch the state cannot take back.
+    ///
     /// # Errors
     /// Whatever the sink fails with.
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), Self::Error>;

@@ -715,7 +715,7 @@ fn an_empty_state_is_filled_by_creations_from_a_stream() {
     assert_eq!(
         (
             updated.batches,
-            updated.rows,
+            updated.objects,
             updated.moved_ways,
             updated.moved_relations
         ),
