@@ -15,7 +15,11 @@
 )]
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 use osmflow::osc::{Replication, sequence_path};
 use osmflow::{MemberType, Timestamp};
@@ -291,7 +295,7 @@ pub fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
         let osc = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osmChange version=\"0.6\">\n{changes}\n</osmChange>\n"
         );
-        files.push((format!("{path}.osc.gz"), osc.into_bytes()));
+        files.push((format!("{path}.osc.gz"), gzip(osc.as_bytes())));
         files.push((
             format!("{path}.state.txt"),
             state_text(sequence).into_bytes(),
@@ -301,4 +305,11 @@ pub fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
     files.push(("state.txt".to_owned(), state_text(latest).into_bytes()));
     write_files(dir, &files);
     Replication::local(dir)
+}
+
+/// `data` as a gzip file, as a server serves the diffs of a stream.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
 }

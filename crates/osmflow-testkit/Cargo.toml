@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 # `osmflow::varint`, and the replication stream the fixtures are written as: a dependency of osmflow's own dev-dependencies is a cycle Cargo allows
+flate2 = { workspace = true, features = ["zlib-rs"] }
 osmflow = { workspace = true, default-features = false, features = ["osc"] }
 
 [lints]

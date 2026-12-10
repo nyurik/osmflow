@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use std::{fs, io, thread};
 
 use MemberType::{Node, Relation, Way};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::osc::Replication;
+use osmflow::osc::{Fetch, Replication};
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
 use redb::{Database, TableDefinition};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
@@ -536,6 +536,118 @@ fn a_batch_cut_short_is_finished_by_the_next_update() {
             "{failure:?}"
         );
     }
+}
+
+const BASE: &str = "https://example.org/replication";
+
+/// A server that serves the files of a directory, and keeps the paths it was asked for.
+#[derive(Clone)]
+struct Serve {
+    dir: PathBuf,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fetch for Serve {
+    fn fetch(&self, url: &str) -> io::Result<Option<Vec<u8>>> {
+        let path = url.strip_prefix(&format!("{BASE}/")).unwrap();
+        self.requests.lock().unwrap().push(path.to_owned());
+        match fs::read(self.dir.join(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The files of a cache, relative to it.
+fn cached(cache: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut dirs = vec![cache.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let relative = path.strip_prefix(cache).unwrap();
+                files.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
+    let dir = TempDir::new().unwrap();
+    let (local, mut log, mut state) = started(dir.path(), true);
+    let server = Serve {
+        dir: local.dir().to_owned(),
+        requests: Arc::default(),
+    };
+    let cache = dir.path().join("cache");
+    let replication = Replication::remote(BASE, &cache, server.clone());
+    let files = |sequences: &[u64]| -> Vec<String> {
+        let mut files: Vec<_> = sequences
+            .iter()
+            .flat_map(|s| [format!("000/000/{s}.osc.gz"), format!("000/000/{s}.state.txt")])
+            .chain(["state.txt".to_owned()])
+            .collect();
+        files.sort();
+        files
+    };
+
+    // Each batch's last diff stays, for the next update to check the stream with; the ones before it go
+    state
+        .update(&replication, &mut log, &one_by_one(101))
+        .unwrap();
+    assert_eq!(cached(&cache), files(&[101]));
+    state
+        .update(&replication, &mut log, &one_by_one(102))
+        .unwrap();
+    assert_eq!(cached(&cache), files(&[102]));
+
+    // A crash leaves the batch's diffs in the cache; a cache that lost them is filled again
+    state.crash_after = Some(4);
+    state
+        .update(&replication, &mut log, &one_by_one(103))
+        .unwrap_err();
+    assert_eq!(cached(&cache), files(&[102, 103]));
+    fs::remove_file(cache.join("000/000/103.osc.gz")).unwrap();
+    server.requests.lock().unwrap().clear();
+    state
+        .update(&replication, &mut log, &one_by_one(103))
+        .unwrap();
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .contains(&"000/000/103.osc.gz".to_owned())
+    );
+    assert_eq!(cached(&cache), files(&[103]));
+    assert_eq!(state.position().unwrap().sequence, 103);
+
+    // A batch of several diffs prunes the ones it merged, and a local stream is never touched
+    let dir = TempDir::new().unwrap();
+    let (local, mut log, mut state) = started(dir.path(), true);
+    let before = cached(local.dir());
+    state
+        .update(&local, &mut log, &UpdateOpts::default())
+        .unwrap();
+    assert_eq!(cached(local.dir()), before);
+    let dir = TempDir::new().unwrap();
+    let (local, mut log, mut state) = started(dir.path(), true);
+    let server = Serve {
+        dir: local.dir().to_owned(),
+        requests: Arc::default(),
+    };
+    let replication = Replication::remote(BASE, dir.path().join("cache"), server);
+    state
+        .update(&replication, &mut log, &UpdateOpts::default())
+        .unwrap();
+    assert_eq!(cached(&dir.path().join("cache")), files(&[103]));
 }
 
 #[test]
