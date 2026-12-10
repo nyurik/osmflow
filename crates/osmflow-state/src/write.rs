@@ -13,7 +13,7 @@ use crate::records::{
     relation_payload, way_payload,
 };
 use crate::update::{Moved, way_pairs};
-use crate::{Changes, StateStoreError};
+use crate::{Changes, DamageError, StateStoreError};
 
 /// What a batch's changes did to the objects that did not change themselves.
 pub(crate) struct Written {
@@ -37,10 +37,11 @@ fn member_pairs(id: u64, members: impl IntoIterator<Item = (MemberType, i64)>) -
 }
 
 fn damaged(table: &'static str, record: &Record) -> StateStoreError {
-    StateStoreError::Damaged {
+    DamageError::Table {
         table,
         key: record.id,
     }
+    .into()
 }
 
 fn sorted(mut pairs: Vec<Pair>) -> Vec<Pair> {

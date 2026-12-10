@@ -9,7 +9,7 @@ use osmflow::{Location, Timestamp};
 use tracing::warn;
 
 use crate::pairs::Pair;
-use crate::{StateStoreError, Stop, StopReason};
+use crate::{StateStoreError, Stop, StopReason, StreamError};
 
 /// How to update.
 #[derive(Debug, Clone)]
@@ -254,11 +254,12 @@ pub(crate) fn check_stream(
     let Some(theirs) = replication.get(sequence)? else {
         let latest = replication.state()?.sequence;
         if latest < sequence {
-            return Err(StateStoreError::StreamEndsBefore {
+            return Err(StreamError::EndsBefore {
                 latest,
                 sequence,
                 url: url.map(str::to_owned),
-            });
+            }
+            .into());
         }
         warn!(
             sequence,
@@ -269,11 +270,12 @@ pub(crate) fn check_stream(
     if theirs.timestamp == time {
         Ok(())
     } else {
-        Err(StateStoreError::StreamTimeDiffers {
+        Err(StreamError::TimeDiffers {
             sequence,
             stream: theirs.timestamp,
             state: time,
             url: url.map(str::to_owned),
-        })
+        }
+        .into())
     }
 }

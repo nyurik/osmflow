@@ -4,7 +4,7 @@ use osmflow::osc::{COMMIT_DELAY, Replication, Start, StateSource, plan};
 use osmflow::{Header, Timestamp};
 use tracing::{info, warn};
 
-use crate::StateStoreError;
+use crate::{StateStoreError, StreamError};
 
 /// Where a PBF file is in its replication stream, from [`replication_start`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +115,15 @@ fn start(
         }
         (Some(g), Some((b, time))) if g == b => Ok((g, time)),
         (Some(given), Some((bound, _))) if given > bound => Err(match header {
-            Some(header) => StateStoreError::SequenceAfterHeader { given, header },
-            None => StateStoreError::SequenceAfterFile {
+            Some(header) => StreamError::AfterHeader { given, header },
+            None => StreamError::AfterFile {
                 given,
                 bound,
                 file_time: file_time.unwrap_or_default(),
                 delay_minutes: COMMIT_DELAY.as_secs() / 60,
             },
-        }),
+        }
+        .into()),
         (Some(g), bound) => {
             if let Some((b, _)) = bound {
                 warn!(
@@ -137,9 +138,10 @@ fn start(
                 .map(|s| s.timestamp);
             Ok((g, time))
         }
-        (None, None) => Err(StateStoreError::NoSequence {
+        (None, None) => Err(StreamError::NoSequence {
             has_time: file_time.is_some(),
-        }),
+        }
+        .into()),
     }
 }
 

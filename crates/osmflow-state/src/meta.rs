@@ -6,8 +6,8 @@ use redb::{
     Database, ReadableDatabase as _, ReadableTable, TableDefinition, TableError, WriteTransaction,
 };
 
-use crate::StateStoreError;
 use crate::cursor::Cursor;
+use crate::{DamageError, StateStoreError};
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
@@ -101,7 +101,7 @@ impl Journal {
 }
 
 fn damaged(entry: &'static str) -> StateStoreError {
-    StateStoreError::DamagedMeta { entry }
+    DamageError::Meta { entry }.into()
 }
 
 fn number(

@@ -18,9 +18,9 @@ use tempfile::TempDir;
 use crate::meta::{Journal, write_journal};
 use crate::testing::{Do, Obj, node, pbf, rel, stream, way};
 use crate::{
-    Applied, Batch, FollowOpts, ImportOpts, MemberRelation, NodeWay, Reader, ReplicationStart,
-    Sink, State, StateBuilder, StateStoreError, Stop, StopReason, UpdateError, UpdateOpts,
-    UpdateStats, WayRecord,
+    Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
+    Reader, ReplicationStart, Sink, SinkError, State, StateBuilder, StateStoreError, Stop,
+    StopReason, UpdateError, UpdateOpts, UpdateStats, WayRecord,
 };
 
 fn old() -> Vec<Obj> {
@@ -620,7 +620,7 @@ fn files_that_do_not_fit_are_refused() {
     let dir = TempDir::new().unwrap();
     assert!(matches!(
         State::open(dir.path().join("none")),
-        Err(StateStoreError::Missing(_))
+        Err(StateStoreError::Files(FilesError::Missing(_)))
     ));
     import(&dir.path().join("a"), &old(), true);
     import(&dir.path().join("b"), &new(), true);
@@ -633,7 +633,10 @@ fn files_that_do_not_fit_are_refused() {
     .unwrap();
     let err = State::open(state_dir(&dir.path().join("a"))).err().unwrap();
     assert!(
-        matches!(err, StateStoreError::NodesOfOtherImport { .. }),
+        matches!(
+            err,
+            StateStoreError::Files(FilesError::NodesOfOtherImport { .. })
+        ),
         "{err}"
     );
 }
@@ -750,14 +753,20 @@ fn files_that_do_not_agree_on_the_revision_are_refused() {
     fs::copy(&at_import, &nodes).unwrap();
     assert!(matches!(
         State::open(&state_files).err(),
-        Some(StateStoreError::NodesBehind { nodes: 1, state: 3 })
+        Some(StateStoreError::Files(FilesError::NodesBehind {
+            nodes: 1,
+            state: 3
+        }))
     ));
     // Ahead of the state
     fs::copy(dir.path().join("nodes-now.cache"), &nodes).unwrap();
     PagedStore::open(&nodes).unwrap().commit(9).unwrap();
     assert!(matches!(
         State::open(&state_files).err(),
-        Some(StateStoreError::NodesAhead { nodes: 9, state: 3 })
+        Some(StateStoreError::Files(FilesError::NodesAhead {
+            nodes: 9,
+            state: 3
+        }))
     ));
     // As it was
     fs::copy(dir.path().join("nodes-now.cache"), &nodes).unwrap();
@@ -780,10 +789,10 @@ fn a_journal_of_another_revision_and_another_format_are_refused() {
     drop(db);
     assert!(matches!(
         State::open(&state_files).err(),
-        Some(StateStoreError::JournalRevision {
+        Some(StateStoreError::Files(FilesError::JournalRevision {
             journal: 7,
             state: 1
-        })
+        }))
     ));
     let db = Database::open(state_files.join("state.redb")).unwrap();
     write_journal(
@@ -800,10 +809,10 @@ fn a_journal_of_another_revision_and_another_format_are_refused() {
     set_meta(&state_files, "format", &99_u64.to_le_bytes());
     assert!(matches!(
         State::open(&state_files).err(),
-        Some(StateStoreError::Format {
+        Some(StateStoreError::Files(FilesError::Format {
             found: 99,
             expected: 1
-        })
+        }))
     ));
 }
 
@@ -824,7 +833,10 @@ fn damaged_values_are_errors_not_zeros() {
     set_meta(&state_files, "sequence", &[1]);
     let err = State::open(&state_files).err().unwrap();
     assert!(
-        matches!(err, StateStoreError::DamagedMeta { entry: "sequence" }),
+        matches!(
+            err,
+            StateStoreError::Damaged(DamageError::Meta { entry: "sequence" })
+        ),
         "{err}"
     );
     set_meta(&state_files, "sequence", &100_u64.to_le_bytes());
@@ -833,21 +845,21 @@ fn damaged_values_are_errors_not_zeros() {
     assert!(
         matches!(
             err,
-            StateStoreError::Damaged {
+            StateStoreError::Damaged(DamageError::Table {
                 table: "ways",
                 key: 0
-            }
+            })
         ),
         "{err}"
     );
 }
 
 /// What a sink that says it is at `applied` makes of the next update.
-fn update_with(dir: &Path, applied: impl FnOnce(i64) -> Option<Applied>) -> StateStoreError {
+fn update_with(dir: &Path, applied: impl FnOnce(i64) -> Option<Applied>) -> SinkError {
     let (replication, mut log, mut state) = started(dir, true);
     log.applied = applied(state.position().unwrap().id);
     match state.update(&replication, &mut log, &one_by_one(103)) {
-        Err(UpdateError::State(e)) => e,
+        Err(UpdateError::Mismatch(e)) => e,
         other => panic!("{:?}", other.map(|s| s.batches)),
     }
 }
@@ -861,17 +873,14 @@ fn a_sink_of_another_state_or_out_of_step_is_refused() {
             revision: 1,
         })
     });
-    assert!(
-        matches!(other, StateStoreError::SinkOfOtherState { .. }),
-        "{other}"
-    );
+    assert!(matches!(other, SinkError::OfOtherState { .. }), "{other}");
     let ahead = update_with(&dir.path().join("b"), |id| {
         Some(Applied { id, revision: 5 })
     });
     assert!(
         matches!(
             ahead,
-            StateStoreError::SinkOutOfStep {
+            SinkError::OutOfStep {
                 sink: 5,
                 state: 1,
                 journal: None
@@ -896,7 +905,7 @@ fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() 
     assert!(
         matches!(
             err,
-            UpdateError::State(StateStoreError::SinkOutOfStep {
+            UpdateError::Mismatch(SinkError::OutOfStep {
                 sink: 1,
                 state: 3,
                 journal: None

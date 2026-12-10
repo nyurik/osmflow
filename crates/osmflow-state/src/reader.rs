@@ -6,12 +6,12 @@ use osmflow::nodes::prelude::*;
 use osmflow::nodes::{PagedReader, PagedStore};
 use osmflow::{Location, MemberType};
 
-use crate::StateStoreError;
 use crate::blocks::{Blocks, Codec, ReadSnapshot, Scan, Snapshot};
 use crate::pairs::PairIndex;
 use crate::records::{
     NodeRecord, Record, Records, RelationRecord, WayRecord, kind_number, kind_of_key, member_key,
 };
+use crate::{DamageError, StateStoreError};
 
 pub(crate) const WAYS: Blocks<Records> = Blocks::new("ways");
 pub(crate) const RELATIONS: Blocks<Records> = Blocks::new("relations");
@@ -247,7 +247,7 @@ impl Reader<'_> {
             .into_iter()
             .map(|(key, relation)| {
                 Ok(MemberRelation {
-                    kind: kind_of_key(key).ok_or(StateStoreError::Damaged {
+                    kind: kind_of_key(key).ok_or(DamageError::Table {
                         table: MEMBER_RELATIONS_TABLE,
                         key,
                     })?,
@@ -267,9 +267,12 @@ fn decoded<T>(
     record: &Record,
     decode: fn(&Record) -> Option<T>,
 ) -> Result<T, StateStoreError> {
-    decode(record).ok_or(StateStoreError::Damaged {
-        table,
-        key: record.id,
+    decode(record).ok_or_else(|| {
+        DamageError::Table {
+            table,
+            key: record.id,
+        }
+        .into()
     })
 }
 

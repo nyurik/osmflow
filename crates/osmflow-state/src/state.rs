@@ -20,7 +20,8 @@ use crate::update::{
 };
 use crate::write::write_batch;
 use crate::{
-    Applied, Batch, FollowOpts, Reader, Sink, StateStoreError, UpdateError, UpdateOpts, UpdateStats,
+    Applied, Batch, FilesError, FollowOpts, Reader, Sink, SinkError, StateStoreError, UpdateError,
+    UpdateOpts, UpdateStats,
 };
 
 /// A complete current copy of OpenStreetMap's topology, in a directory of two files: `nodes.cache`, every node's
@@ -54,18 +55,19 @@ impl State {
         let (db_path, nodes_path) = (dir.join(STATE_FILE), dir.join(NODES_FILE));
         for path in [&db_path, &nodes_path] {
             if !path.exists() {
-                return Err(StateStoreError::Missing(path.clone()));
+                return Err(FilesError::Missing(path.clone()).into());
             }
         }
         let db = Database::open(&db_path)?;
         let Some((format, meta)) = meta::read(&db)? else {
-            return Err(StateStoreError::NotImported(db_path));
+            return Err(FilesError::NotImported(db_path).into());
         };
         if format != FORMAT {
-            return Err(StateStoreError::Format {
+            return Err(FilesError::Format {
                 found: format,
                 expected: FORMAT,
-            });
+            }
+            .into());
         }
         let store = PagedStore::open(&nodes_path)?;
         let state = meta.position.id;
@@ -74,19 +76,19 @@ impl State {
             .get(ID_KEY)
             .and_then(|b| Some(i64::from_le_bytes(b.try_into().ok()?)));
         if nodes != Some(state) {
-            return Err(StateStoreError::NodesOfOtherImport { state, nodes });
+            return Err(FilesError::NodesOfOtherImport { state, nodes }.into());
         }
         let (nodes, state) = (store.stamp(), meta.position.revision);
         if nodes > state {
-            return Err(StateStoreError::NodesAhead { nodes, state });
+            return Err(FilesError::NodesAhead { nodes, state }.into());
         }
         if nodes + 1 < state {
-            return Err(StateStoreError::NodesBehind { nodes, state });
+            return Err(FilesError::NodesBehind { nodes, state }.into());
         }
         if let Some(journal) = meta.journal.as_ref().map(|j| j.revision)
             && journal != state + 1
         {
-            return Err(StateStoreError::JournalRevision { journal, state });
+            return Err(FilesError::JournalRevision { journal, state }.into());
         }
         Ok(Self {
             db,
@@ -101,7 +103,7 @@ impl State {
     fn meta(&self) -> Result<Meta, StateStoreError> {
         meta::read(&self.db)?
             .map(|(_, meta)| meta)
-            .ok_or_else(|| StateStoreError::NotImported(STATE_FILE.into()))
+            .ok_or_else(|| FilesError::NotImported(STATE_FILE.into()).into())
     }
 
     /// Where the state is: its identity, its place in the replication stream, and its revision.
@@ -389,12 +391,12 @@ fn sink_has_batch(
     id: i64,
     revision: u64,
     journal: Option<u64>,
-) -> Result<bool, StateStoreError> {
+) -> Result<bool, SinkError> {
     let Some(applied) = applied else {
         return Ok(false);
     };
     if applied.id != id {
-        return Err(StateStoreError::SinkOfOtherState {
+        return Err(SinkError::OfOtherState {
             sink: applied.id,
             state: id,
         });
@@ -402,7 +404,7 @@ fn sink_has_batch(
     match journal {
         Some(j) if applied.revision == j => Ok(true),
         _ if applied.revision == revision => Ok(false),
-        _ => Err(StateStoreError::SinkOutOfStep {
+        _ => Err(SinkError::OutOfStep {
             sink: applied.revision,
             state: revision,
             journal,

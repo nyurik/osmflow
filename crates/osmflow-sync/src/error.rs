@@ -2,7 +2,7 @@ use std::io;
 
 use osmflow::PbfError;
 use osmflow::osc::OscError;
-use osmflow_state::{StateStoreError, UpdateError};
+use osmflow_state::{SinkError, StateStoreError, UpdateError};
 
 /// An error of an import, an update or a status.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +20,10 @@ pub enum SyncError {
     /// not the state's. An import again makes them.
     #[error(transparent)]
     Store(#[from] StateStoreError),
+    /// The database is another state's, or out of step with this one, as after restoring either from a backup. An
+    /// import again makes both.
+    #[error(transparent)]
+    Mismatch(#[from] SinkError),
     /// Another I/O error.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -43,6 +47,7 @@ impl From<UpdateError<Self>> for SyncError {
     fn from(e: UpdateError<Self>) -> Self {
         match e {
             UpdateError::State(e) => Self::Store(e),
+            UpdateError::Mismatch(e) => Self::Mismatch(e),
             UpdateError::Sink(e) => e,
         }
     }

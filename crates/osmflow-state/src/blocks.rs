@@ -16,7 +16,7 @@ use redb::{
     WriteTransaction,
 };
 
-use crate::StateStoreError;
+use crate::{DamageError, StateStoreError};
 
 /// IDs per block.
 pub(crate) const BLOCK: u64 = 256;
@@ -278,10 +278,10 @@ impl<C: Codec> Blocks<C> {
     }
 
     fn decode(&self, block: u64, bytes: &[u8]) -> Result<Vec<C::Item>, StateStoreError> {
-        C::decode(block, bytes).ok_or(StateStoreError::Damaged {
+        C::decode(block, bytes).ok_or(StateStoreError::from(DamageError::Table {
             table: self.name,
             key: block,
-        })
+        }))
     }
 
     /// The items with these IDs, in any order and with repeats, sorted.

@@ -27,7 +27,9 @@ mod write;
 pub use osmflow;
 
 pub use crate::builder::{ImportOpts, ImportStats, StateBuilder};
-pub use crate::error::{StateStoreError, UpdateError};
+pub use crate::error::{
+    DamageError, FilesError, SinkError, StateStoreError, StreamError, UpdateError,
+};
 pub use crate::follow::FollowOpts;
 pub use crate::meta::Position;
 pub use crate::position::{ReplicationStart, replication_start};

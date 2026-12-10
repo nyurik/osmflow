@@ -8,7 +8,9 @@ use osmflow::{PbfError, Timestamp};
 
 /// An error of the state: of importing into it, reading it, or applying diffs to it.
 ///
-/// Those about files that do not fit together, or a damaged `state.redb`, are cured by importing again.
+/// The detail enums say what is wrong with the files ([`FilesError`]), the replication stream
+/// ([`StreamError`]) or the data in them ([`DamageError`]). Those about files that do not fit together, or damaged
+/// data in `state.redb`, are cured by importing again.
 #[derive(Debug, thiserror::Error)]
 pub enum StateStoreError {
     /// Reading the PBF file failed.
@@ -26,6 +28,37 @@ pub enum StateStoreError {
     /// Another I/O error.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The state's files are missing, of different imports, or not at revisions that fit.
+    #[error(transparent)]
+    Files(#[from] FilesError),
+    /// The replication stream is not the state's, or an import has no usable sequence in it.
+    #[error(transparent)]
+    Stream(#[from] StreamError),
+    /// The data in `state.redb` cannot be read.
+    #[error(transparent)]
+    Damaged(#[from] DamageError),
+    /// Objects were pushed out of ascending ID order, or twice: a block of a table was written twice, so one write
+    /// would have replaced the other. The PBF file must be sorted by type and ID.
+    #[error("{table}: IDs {first} to {last} came twice or out of order; the PBF file must be sorted by type and ID", first = .block * 256, last = .block * 256 + 255)]
+    NotAscending {
+        /// The table's name.
+        table: &'static str,
+        /// The block, of 256 IDs.
+        block: u64,
+    },
+    /// An update failed or was cut short in the middle of a batch: the state cannot be read until the next
+    /// [`State::update`](crate::State::update) finishes the batch.
+    #[error("an update was interrupted; run `update` to finish it before reading the state")]
+    Interrupted,
+    /// A crash made by a test.
+    #[cfg(test)]
+    #[error("injected failure after step {0}")]
+    Injected(u8),
+}
+
+/// What is wrong with a state's files, from [`State::open`](crate::State::open): an import again makes them.
+#[derive(Debug, thiserror::Error)]
+pub enum FilesError {
     /// A file is missing: the state is made by an import.
     #[error("{path} does not exist; import again", path = .0.display())]
     Missing(PathBuf),
@@ -75,27 +108,37 @@ pub enum StateStoreError {
         /// The state's revision.
         state: u64,
     },
-    /// A value in `state.redb` cannot be read as what its table keeps.
+}
+
+/// A value in `state.redb` that cannot be read as what its table keeps; an import again makes it.
+#[derive(Debug, thiserror::Error)]
+pub enum DamageError {
+    /// A block, member or record of a table.
     #[error("state.redb is damaged: table {table}, key {key}; import again")]
-    Damaged {
+    Table {
         /// The table's name.
         table: &'static str,
         /// The key of the block, or of the member in the member index, that cannot be read; or the ID of the
         /// object whose record cannot be read.
         key: u64,
     },
-    /// An entry of the `meta` table cannot be read.
+    /// An entry of the `meta` table.
     #[error("state.redb is damaged: meta entry {entry}; import again")]
-    DamagedMeta {
+    Meta {
         /// The entry's name.
         entry: &'static str,
     },
-    /// The replication stream ends before the state's sequence, so it is not the data's stream.
+}
+
+/// Why a replication stream does not fit a state or an import.
+#[derive(Debug, thiserror::Error)]
+pub enum StreamError {
+    /// The stream ends before the state's sequence, so it is not the data's stream.
     #[error(
         "the replication stream ends at diff {latest}, before the data's {sequence}: it is not the stream of this data{}",
         named(.url.as_deref())
     )]
-    StreamEndsBefore {
+    EndsBefore {
         /// The stream's latest sequence.
         latest: u64,
         /// The state's sequence.
@@ -103,13 +146,13 @@ pub enum StateStoreError {
         /// The stream the state follows, if it names one.
         url: Option<String>,
     },
-    /// The replication stream's diff at the state's sequence has another time, so it is not the data's stream.
+    /// The stream's diff at the state's sequence has another time, so it is not the data's stream.
     #[error(
         "the replication stream's diff {sequence} is at {stream}, but the data's is at {state}: it is not the stream of \
          this data{}",
         named(.url.as_deref())
     )]
-    StreamTimeDiffers {
+    TimeDiffers {
         /// The state's sequence.
         sequence: u64,
         /// The time of the stream's diff.
@@ -125,7 +168,7 @@ pub enum StateStoreError {
          {header} or earlier",
         .header + 1
     )]
-    SequenceAfterHeader {
+    AfterHeader {
         /// The sequence given.
         given: u64,
         /// The header's.
@@ -137,7 +180,7 @@ pub enum StateStoreError {
          after it is made, so diffs {} to {given} may have changes it does not have; give sequence {bound} or earlier",
         .bound + 1
     )]
-    SequenceAfterFile {
+    AfterFile {
         /// The sequence given.
         given: u64,
         /// The last sequence the file is known to have.
@@ -156,9 +199,14 @@ pub enum StateStoreError {
         /// Whether the file has a timestamp, so a stream would find the sequence.
         has_time: bool,
     },
+}
+
+/// A sink that does not fit the state it is given batches of, from [`State::update`](crate::State::update).
+#[derive(Debug, thiserror::Error)]
+pub enum SinkError {
     /// The sink was filled by another state.
     #[error("the sink follows the state {sink}, not this one, {state}")]
-    SinkOfOtherState {
+    OfOtherState {
         /// The identity the sink has.
         sink: i64,
         /// The state's identity.
@@ -169,7 +217,7 @@ pub enum StateStoreError {
         "the sink is at revision {sink}, but the state is at {state} and its unfinished batch is {journal:?}; the sink \
          is out of step"
     )]
-    SinkOutOfStep {
+    OutOfStep {
         /// The revision the sink has.
         sink: u64,
         /// The state's revision.
@@ -177,23 +225,6 @@ pub enum StateStoreError {
         /// The revision of the batch a crash left unfinished, if one is.
         journal: Option<u64>,
     },
-    /// Objects were pushed out of ascending ID order, or twice: a block of a table was written twice, so one write
-    /// would have replaced the other. The PBF file must be sorted by type and ID.
-    #[error("{table}: IDs {first} to {last} came twice or out of order; the PBF file must be sorted by type and ID", first = .block * 256, last = .block * 256 + 255)]
-    NotAscending {
-        /// The table's name.
-        table: &'static str,
-        /// The block, of 256 IDs.
-        block: u64,
-    },
-    /// An update failed or was cut short in the middle of a batch: the state cannot be read until the next
-    /// [`State::update`](crate::State::update) finishes the batch.
-    #[error("an update was interrupted; run `update` to finish it before reading the state")]
-    Interrupted,
-    /// A crash made by a test.
-    #[cfg(test)]
-    #[error("injected failure after step {0}")]
-    Injected(u8),
 }
 
 /// How the messages name a stream.
@@ -218,6 +249,9 @@ pub enum UpdateError<E: Error + 'static> {
     /// Reading the stream or the state, or writing the state, failed.
     #[error(transparent)]
     State(#[from] StateStoreError),
+    /// The sink is another state's, or out of step with this one. Import again, or the sink.
+    #[error(transparent)]
+    Mismatch(#[from] SinkError),
     /// The sink failed. The batch is not kept: the next update runs it again.
     #[error("the sink failed: {0}")]
     Sink(#[source] E),
