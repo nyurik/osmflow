@@ -240,7 +240,8 @@ batch     none pending
   `--replication`, and the sequence is found from the file's timestamp, as for `sync import`; `--sequence` and
   `--cache` are as there. `--no-tags` keeps no tags or metadata, which makes the state smaller and faster.
 - **`status`** shows the state's place in its stream, its identity and revision, whether it keeps tags, and whether a
-  batch was left half done, which the next update finishes.
+  batch was left half done, which the next update finishes, or discards if its sink does not have it and it has more
+  diffs than the update's `max_diffs`.
 
 A state is imported again when it is lost or damaged: nothing makes it from anything else.
 
@@ -279,7 +280,8 @@ state     revision 13, sequence 4966 at 2026-11-08T21:21:00Z of https://download
 - **`update`** checks that the stream is the database's, downloads the diffs into `--cache`, `<dir>/replication` by
   default, and applies up to `--max-diffs` of them (60 by default) per transaction. A diff is downloaded once, and
   each batch, once applied, deletes the cached diffs of earlier sequences, so the cache keeps the last one. A stream given as a directory is read where it is, and never deleted from. If a crash left a
-  batch half done, it finishes it first. With `--follow` it then
+  batch half done, it finishes it first; a batch the database refused, as one that ran into a timeout, is applied
+  again in batches of `--max-diffs` when it had more diffs than that. With `--follow` it then
   waits (`--wait`, `60s` by default) for newer diffs and applies them, until stopped. `--max-runtime` (`90s`,
   `20m`, `2h` or `1h30m`) and the first Ctrl+C, SIGTERM or SIGHUP stop it before the next batch, after finishing the
   one in progress; a second Ctrl+C stops it at once, and the next update does that batch again. The exit

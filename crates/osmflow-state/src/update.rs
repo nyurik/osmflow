@@ -15,7 +15,8 @@ use crate::{StateStoreError, Stop, StopReason, StreamError};
 #[derive(Debug, Clone)]
 pub struct UpdateOpts {
     /// The most diffs applied in one batch, 60 by default. Merged, they cost far less than one at a time, as an
-    /// object changed in several is written once.
+    /// object changed in several is written once. An unfinished batch of more diffs that the sink does not have is
+    /// discarded, and its diffs applied in batches of this many, as [`State::update`](crate::State::update) says.
     pub max_diffs: u64,
     /// The last sequence to apply, instead of the stream's latest. It is not clamped: a sequence the stream has not
     /// published yet makes the batch that reaches it fail with [`OscError::NotPublished`](osmflow::osc::OscError::NotPublished),

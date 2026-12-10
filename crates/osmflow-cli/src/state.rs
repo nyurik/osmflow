@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use osmflow::osc::Replication;
 use osmflow::{PbfReader, Timestamp};
-use osmflow_state::{ImportOpts, Position, State, StateBuilder};
+use osmflow_state::{ImportOpts, State, StateBuilder};
 
 use crate::input::fetch;
 use crate::output::out;
@@ -103,7 +103,7 @@ pub fn run(args: &Args) -> Result<()> {
                 "tags      {}",
                 if state.tags() { "on" } else { "off" }
             ))?;
-            out(format_args!("batch     {}", pending(&state, &at)))?;
+            out(format_args!("batch     {}", pending(&state)))?;
         }
     }
     Ok(())
@@ -117,12 +117,9 @@ pub fn imported([nodes, tagged, ways, relations]: [u64; 4]) -> Result<()> {
 }
 
 /// Whether the state has a batch left half done, as a line of the status.
-fn pending(state: &State, at: &Position) -> String {
+fn pending(state: &State) -> String {
     if state.pending() {
-        format!(
-            "pending: the next update finishes revision {}",
-            at.revision + 1
-        )
+        "pending: a batch left half done, which the next update finishes or discards".to_owned()
     } else {
         "none pending".to_owned()
     }

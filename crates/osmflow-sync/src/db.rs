@@ -23,7 +23,8 @@ pub struct DbState {
     /// The identity of the state the database follows, made by its import: the state's [`osmflow_state::Batch::id`], which the
     /// state refuses a database without.
     pub id: i64,
-    /// The last revision of the state applied: 1 after the import, one more after each update batch.
+    /// The last revision of the state applied: 1 after the import, and higher after each update batch, one more unless
+    /// the state discarded a batch the database refused, whose revision no batch gets.
     pub rev: i64,
     /// The replication stream's base URL, if known.
     pub url: Option<String>,

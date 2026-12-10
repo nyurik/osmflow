@@ -95,8 +95,9 @@ pub enum FilesError {
         /// The state's revision.
         state: u64,
     },
-    /// The node file is more than one revision behind `state.redb`, as after restoring the node file from a backup;
-    /// one revision behind is what a crash between the two commits leaves, which an update repairs.
+    /// The node file is behind `state.redb` by more than its last batch, as after restoring the node file from a
+    /// backup; at the revision before the last batch is what a crash between the two commits leaves, which an update
+    /// repairs.
     #[error("the node file is at revision {nodes}, behind state.redb's {state}; import again")]
     NodesBehind {
         /// The node file's revision.
@@ -104,13 +105,18 @@ pub enum FilesError {
         /// The state's revision.
         state: u64,
     },
-    /// The journal of an unfinished batch is not of the batch after the state's revision.
-    #[error("the journal is of revision {journal}, but the batch after revision {state} is {}", .state + 1)]
+    /// The journal of an unfinished batch is not of the revision the state gives its next batch: one more than its
+    /// own, or more after discarded batches.
+    #[error(
+        "the journal is of revision {journal}, but the batch after revision {state} is {expected}"
+    )]
     JournalRevision {
         /// The revision the journal is of.
         journal: u64,
         /// The state's revision.
         state: u64,
+        /// The revision the state gives its next batch.
+        expected: u64,
     },
 }
 

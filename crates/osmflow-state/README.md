@@ -79,8 +79,9 @@ A state is a directory of two files:
 
 The tables of `state.redb`:
 
-* **`meta`**: the format, a random identity, the revision (1 after the import, one more per batch), the replication
-  stream's URL, sequence and time, whether tags are kept, and the journal of a batch in progress.
+* **`meta`**: the format, a random identity, the revision (1 after the import, higher after each batch), the
+  replication stream's URL, sequence and time, whether tags are kept, the journal of a batch in progress, and, after a
+  discarded batch, the revision the next batch gets and the one the node file may be at.
 * **`node_ways`**: the ways through each node. **`member_relations`**: the relations that have each node, way or
   relation as a member. Both are one pair index, stored in blocks of 256 keys.
 * **`ways`**: each way's node IDs and a flag byte whose bit 0 says its tags make it an area, by
@@ -130,15 +131,31 @@ error before 5) is run again: the old locations go back into the node file, and 
 sink too, unless `Sink::applied` says the sink has it. So a sink must accept a batch twice. Until the next `update`
 finishes the batch, `State::reader` is an error (`Interrupted`).
 
+A journaled batch the sink does not have, which `Sink::applied` shows by being at the state's revision and sequence,
+and that has more diffs than the update's `max_diffs`, is discarded instead: the old locations go back, the journal
+is dropped in one commit, and the update goes on from the state's sequence in batches of `max_diffs`. So when a sink
+fails a batch because it is too large, as when its server times out, an update with a lower `max_diffs` gets past
+it. A crash before the journal is dropped leaves it for the next update to look at again, and a crash after leaves
+the state as it was before the batch. A batch that fits `max_diffs` is sent again as it was, and so is any batch to a
+sink whose `applied` returns none, which may have it. A sink that does not record the import's revision and sequence
+(`StateBuilder::id`, revision 1) returns none until its first batch, so its first batch is never discarded.
+
+Revisions only grow, and each names one batch, with one range of sequences: a batch sent again keeps its revision,
+and a discarded batch's revision is given to no other batch. The first batch after a discard skips it, as the
+commit that drops the journal records, so a sink's revisions can go from 7 to 9. A sink that keeps something of a
+batch it failed by its revision, such as what it wrote of it, can tell from the revision whether a batch is that one
+again, and must accept a revision more than one after its own.
+
 `Sink::applied` gives the identity, revision and sequence the sink committed last: a sink stores all three, committed
 with the batch's data, from `Batch::id`, `Batch::revision` and the end of `Batch::sequences`. The state asks once per
 update that has work or a journal, and refuses a sink that follows another state or is out of step: at the state's
 revision and sequence, or, if the sink has the unfinished batch, at the journal's revision and last sequence. The
 sequence is checked as well as the revision because copies of a state directory share the identity, and where their
 batches end depends on `max_diffs`: two copies can reach one revision at different sequences, and a sink moved from
-one to the other would otherwise miss diffs without a word. A sink that returns none is trusted. A node file of another import, ahead of `state.redb` or more than one
-revision behind it, a journal that is not the next revision's, or a format this version does not read, is an error
-that an import again fixes: nothing is rebuilt from anything else.
+one to the other would otherwise miss diffs without a word. A sink that returns none is trusted. A node file of
+another import, ahead of `state.redb` or behind it by more than the last batch, a journal that is not of the next
+batch's revision, or a format this version does not read, is an error that an import again fixes: nothing is rebuilt
+from anything else.
 
 `Batch::changes` has every changed object as the diffs give it, negative IDs included; the records, the pair indexes
 and the node locations leave those out. `moved_ways` and `moved_relations` are objects that are not in `changes`: a

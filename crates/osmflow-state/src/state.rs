@@ -43,8 +43,8 @@ pub struct State {
 
 impl State {
     /// Opens the state in `dir`, made by an import. Opening checks that the files are of one import and that the node
-    /// file is not ahead of `state.redb` or more than one revision behind it, which is what a crash leaves; a batch
-    /// cut short by a crash is finished by the next [`update`](Self::update).
+    /// file is not ahead of `state.redb` or behind it by more than its last batch, which is what a crash leaves; a batch
+    /// cut short by a crash is finished, or discarded, by the next [`update`](Self::update).
     ///
     /// # Errors
     /// If a file is missing, an import did not finish, the files are of different imports, one is restored from a
@@ -82,13 +82,18 @@ impl State {
         if nodes > state {
             return Err(FilesError::NodesAhead { nodes, state }.into());
         }
-        if nodes + 1 < state {
+        if nodes < state && nodes != meta.previous {
             return Err(FilesError::NodesBehind { nodes, state }.into());
         }
         if let Some(journal) = meta.journal.as_ref().map(|j| j.revision)
-            && journal != state + 1
+            && journal != meta.next
         {
-            return Err(FilesError::JournalRevision { journal, state }.into());
+            return Err(FilesError::JournalRevision {
+                journal,
+                state,
+                expected: meta.next,
+            }
+            .into());
         }
         Ok(Self {
             db,
@@ -121,7 +126,7 @@ impl State {
     }
 
     /// Whether a batch was begun and not finished, as after a crash or a sink's error: the next
-    /// [`update`](Self::update) finishes it, and until then [`reader`](Self::reader) is an error.
+    /// [`update`](Self::update) finishes it, or discards it, and until then [`reader`](Self::reader) is an error.
     #[must_use]
     pub fn pending(&self) -> bool {
         self.pending
@@ -167,6 +172,25 @@ impl State {
     /// [`OscError::NotPublished`](osmflow::osc::OscError::NotPublished) for the batch that reaches it; a cache
     /// directory of another stream is [`OscError::CacheOfOtherStream`](osmflow::osc::OscError::CacheOfOtherStream);
     /// [`UpdateError::Sink`] if the sink fails, which is not kept.
+    ///
+    /// # A batch the sink does not have
+    /// A batch begun and not committed, after a crash or a sink's error, is [`pending`](Self::pending), and the next
+    /// update deals with it first:
+    ///
+    /// * If [`Sink::applied`] is the batch's revision and last sequence, the sink has it: the state's side is finished
+    ///   without sending it again.
+    /// * If it is the state's revision and sequence, the sink does not have it. A batch of more diffs than
+    ///   [`UpdateOpts::max_diffs`] is discarded: the old node locations go back, and the journal is dropped, in one
+    ///   commit. The update then goes on from the state's sequence in batches of `max_diffs`, as if the batch had never
+    ///   begun but for its revision, so lowering `max_diffs` gets past a batch too large for the sink, as one that times
+    ///   out. A batch of no more diffs than `max_diffs` is sent again as it was.
+    /// * If it is none, the sink cannot tell, and the batch is sent again as it was: it may have it.
+    ///
+    /// A discarded batch's revision is not given to another batch: the first batch after it skips it, as the commit
+    /// that drops the journal records, so a crash does not undo it. Revisions only grow, and each names one batch, with
+    /// one range of sequences, whether or not the sink committed it, so a sink that keeps something of a batch it
+    /// failed by its revision, such as the part it wrote, never mistakes another batch for it. A sink must therefore
+    /// accept a batch whose revision is more than one after its own.
     pub fn update<S: Sink>(
         &mut self,
         replication: &Replication,
@@ -186,13 +210,13 @@ impl State {
             });
         }
         let applied = sink.applied().map_err(UpdateError::Sink)?;
-        self.recover(replication, sink, applied)?;
-        let mut at = self.position()?;
+        self.recover(replication, sink, applied, opts.max_diffs)?;
+        let meta = self.meta()?;
         let mut total = UpdateStats {
-            sequence: at.sequence.cast_signed(),
+            sequence: meta.position.sequence.cast_signed(),
             ..UpdateStats::default()
         };
-        let mut next = at.sequence + 1;
+        let (mut next, mut revision) = (meta.position.sequence + 1, meta.next);
         while next <= latest {
             if let Some(reason) = opts.stop.reason() {
                 total.stopped = Some(reason);
@@ -200,10 +224,9 @@ impl State {
             }
             let last = batch_end(next, latest, opts.max_diffs);
             let t = Instant::now();
-            at.revision += 1;
-            let batch = self.run(replication, sink, at.revision, next..=last, None)?;
+            let batch = self.run(replication, sink, revision, next..=last, None)?;
             info!(
-                revision = at.revision,
+                revision,
                 sequences = format!("{next}..={last}"),
                 changes = batch.objects,
                 moved_ways = batch.moved_ways,
@@ -213,6 +236,7 @@ impl State {
             );
             total.add(&batch);
             next = last + 1;
+            revision += 1;
         }
         Ok(total)
     }
@@ -221,8 +245,9 @@ impl State {
     /// state is up to date with [`FollowOpts::once`], or a stop is asked for through [`FollowOpts::stop`]. Each batch
     /// is [`update`](Self::update)'s.
     ///
-    /// A batch left half done, as after a crash or a sink's error, is finished first, even when the stream has nothing
-    /// newer, so the state is not [`pending`](Self::pending) when this returns without an error.
+    /// A batch left half done, as after a crash or a sink's error, is finished or discarded first, as
+    /// [`update`](Self::update) says, even when the stream has nothing newer, so the state is not
+    /// [`pending`](Self::pending) when this returns without an error.
     ///
     /// A stop is looked at before each batch and while waiting, so a batch is always finished before the loop
     /// returns. [`UpdateStats::stopped`] says why a stop ended the loop, except for the time limit passing while the
@@ -262,16 +287,18 @@ impl State {
         Ok(total)
     }
 
-    /// Checks that the sink is where the state is, and finishes what an update left half done, if it did.
+    /// Checks that the sink is where the state is, and finishes what an update left half done, if it did, or discards
+    /// a batch the sink does not have that has more diffs than `max_diffs`.
     fn recover<S: Sink>(
         &mut self,
         replication: &Replication,
         sink: &mut S,
         applied: Option<Applied>,
+        max_diffs: u64,
     ) -> Result<(), UpdateError<S::Error>> {
         let meta = self.meta()?;
         let revision = meta.position.revision;
-        let has = sink_has_batch(applied, &meta.position, meta.journal.as_ref())?;
+        let has = sink_has(applied, &meta.position, meta.journal.as_ref())?;
         if !self.pending {
             return Ok(());
         }
@@ -283,21 +310,36 @@ impl State {
             info!(revision, "brought the node file up to the state");
         }
         if let Some(journal) = meta.journal {
+            // Only the journal is committed before the transaction is: the node file's changes are not, but an error
+            // leaves them in this process's store
             for &(id, old) in &journal.old {
                 put_location(&mut self.store, id, old)?;
             }
+            let sequences = journal.first..=journal.last;
+            if has == SinkHas::State && journal.last + 1 - journal.first > max_diffs.max(1) {
+                self.crash_point(6)?;
+                meta::discard_journal(&self.db, &journal)?;
+                self.pending = false;
+                info!(
+                    revision = journal.revision,
+                    sequences = format!("{sequences:?}"),
+                    max_diffs,
+                    "discarded an unfinished batch the sink does not have, to batch its diffs again"
+                );
+                self.crash_point(7)?;
+                return Ok(());
+            }
             info!(
                 revision = journal.revision,
-                sink_has_it = has,
+                sink_has_it = has == SinkHas::Batch,
                 "ran an interrupted batch again"
             );
-            let sequences = journal.first..=journal.last;
             self.run(
                 replication,
                 sink,
                 journal.revision,
                 sequences,
-                Some((&journal, has)),
+                Some((&journal, has == SinkHas::Batch)),
             )?;
         }
         self.pending = false;
@@ -343,10 +385,11 @@ impl State {
         let txn = self.db.begin_write().map_err(StateStoreError::from)?;
         let written = write_batch(&txn, &changes, &moved, self.tags)?;
         let mut at = self.position()?;
+        let previous = at.revision;
         at.revision = revision;
         at.sequence = last;
         at.timestamp = timestamp;
-        meta::set_position(&txn, &at, first)?;
+        meta::set_position(&txn, &at, first, previous)?;
         self.crash_point(3)?;
         if !again.is_some_and(|(_, has)| has) {
             let snapshot = WriteSnapshot::new(&txn);
@@ -417,17 +460,28 @@ impl State {
     }
 }
 
-/// Whether the sink already has the batch a crash left unfinished, from what it says it has applied; an error if it
-/// follows another state, or is at neither the state's revision and sequence nor its unfinished batch's. The sequence
-/// matters as well as the revision: copies of a state reach one revision at different sequences if their batches are
-/// of different sizes.
-pub(crate) fn sink_has_batch(
+/// What a sink has of the state, from what it says it has applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkHas {
+    /// The sink cannot tell.
+    Unknown,
+    /// The state as committed, without the batch a crash or an error left unfinished, if there is one.
+    State,
+    /// The unfinished batch.
+    Batch,
+}
+
+/// What the sink has of the state at `at` and of its unfinished batch, from what it says it has applied; an error if
+/// it follows another state, or is at neither the state's revision and sequence nor its unfinished batch's. The
+/// sequence matters as well as the revision: copies of a state reach one revision at different sequences if their
+/// batches are of different sizes.
+pub(crate) fn sink_has(
     applied: Option<Applied>,
     at: &Position,
     journal: Option<&Journal>,
-) -> Result<bool, SinkCheckError> {
+) -> Result<SinkHas, SinkCheckError> {
     let Some(applied) = applied else {
-        return Ok(false);
+        return Ok(SinkHas::Unknown);
     };
     if applied.id != at.id {
         return Err(SinkCheckError::OfOtherState {
@@ -437,9 +491,9 @@ pub(crate) fn sink_has_batch(
     }
     let sink = (applied.revision, applied.sequence);
     if journal.is_some_and(|j| sink == (j.revision, j.last)) {
-        Ok(true)
+        Ok(SinkHas::Batch)
     } else if sink == (at.revision, at.sequence) {
-        Ok(false)
+        Ok(SinkHas::State)
     } else {
         Err(SinkCheckError::OutOfStep {
             sink: applied.revision,

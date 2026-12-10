@@ -267,6 +267,8 @@ impl StateBuilder {
             },
             tags: self.tags,
             first: self.start.sequence,
+            previous: IMPORT_REVISION - 1,
+            next: IMPORT_REVISION + 1,
             journal: None,
         };
         MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
