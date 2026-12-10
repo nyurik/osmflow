@@ -14,7 +14,7 @@ use redb::{Database, Durability, WriteTransaction};
 use tracing::info;
 
 use crate::blocks::Blocks;
-use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
+use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, random_id, remove_node_file};
 use crate::meta::{self, Meta, Position};
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
 use crate::records::{
@@ -22,9 +22,8 @@ use crate::records::{
     way_payload,
 };
 use crate::sort::Sorter;
-use crate::{
-    ReplicationStart, StateStoreError, random_id, remove_node_file, replication_start, way_pairs,
-};
+use crate::update::way_pairs;
+use crate::{ReplicationStart, StateStoreError, replication_start};
 
 /// The revision of the imported data.
 const IMPORT_REVISION: u64 = 1;
@@ -134,6 +133,12 @@ impl StateBuilder {
             nodes: 0,
             counts: [const { AtomicU64::new(0) }; 3],
         })
+    }
+
+    /// The identity the new state has, which a sink that follows it stores with its revision ([`Batch::id`](crate::Batch::id)).
+    #[must_use]
+    pub fn id(&self) -> i64 {
+        self.id
     }
 
     /// Loads the locations of the file's nodes into the node file, which must be done before the blocks are pushed:

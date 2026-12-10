@@ -1,4 +1,4 @@
-//! Files and identities shared by the state and osmflow-sync's mirror.
+//! The state's files and identities.
 
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::Path;
@@ -9,7 +9,7 @@ use std::{fs, io};
 ///
 /// # Errors
 /// If a file exists and cannot be removed.
-pub fn remove_node_file(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_node_file(path: &Path) -> io::Result<()> {
     for ext in ["", ".dir", ".undo"] {
         let mut p = path.as_os_str().to_owned();
         p.push(ext);
@@ -25,7 +25,7 @@ pub fn remove_node_file(path: &Path) -> io::Result<()> {
 /// system's random source, once per thread and then stepped; the time is hashed too, to tell apart imports that
 /// start alike.
 #[must_use]
-pub fn random_id() -> i64 {
+pub(crate) fn random_id() -> i64 {
     let mut h = RandomState::new().build_hasher();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     h.write_u128(now.map_or(0, |d| d.as_nanos()));

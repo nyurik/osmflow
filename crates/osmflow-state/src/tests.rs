@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{fs, io, thread};
 
 use MemberType::{Node, Relation, Way};
@@ -17,7 +18,8 @@ use crate::meta::{Journal, write_journal};
 use crate::testing::{Do, Obj, node, pbf, rel, stream, way};
 use crate::{
     Applied, Batch, FollowOpts, ImportOpts, MemberRelation, NodeWay, Reader, ReplicationStart,
-    Sink, State, StateBuilder, StateStoreError, UpdateError, UpdateOpts, WayRecord,
+    Sink, State, StateBuilder, StateStoreError, Stop, StopReason, UpdateError, UpdateOpts,
+    UpdateStats, WayRecord,
 };
 
 fn old() -> Vec<Obj> {
@@ -127,6 +129,8 @@ struct Log {
     revisions: Vec<u64>,
     seen: Vec<Seen>,
     ways: BTreeMap<i64, Vec<i64>>,
+    /// Runs at the end of each batch.
+    after: Option<Box<dyn Fn()>>,
 }
 
 /// What a batch showed the sink.
@@ -179,6 +183,9 @@ impl Sink for Log {
             id: batch.id,
             revision: batch.revision,
         });
+        if let Some(after) = &self.after {
+            after();
+        }
         Ok(())
     }
 }
@@ -979,4 +986,94 @@ fn follow_applies_what_the_stream_has_and_returns() {
     let again = state.follow(&replication, &mut log, &opts).unwrap();
     assert_eq!((again.batches, again.sequence), (0, 103));
     assert_eq!(dump(&state), complete(&dir.path().join("whole"), true).0);
+}
+
+/// Follows the stream of `started` with `opts`, `after` running at the end of each batch, and returns what it applied
+/// with the pieces to go on from.
+fn follow_in(
+    dir: &Path,
+    opts: &FollowOpts,
+    after: Option<Box<dyn Fn()>>,
+) -> (UpdateStats, Replication, Log, State) {
+    let (replication, mut log, mut state) = started(dir, true);
+    log.after = after;
+    let total = state.follow(&replication, &mut log, opts).unwrap();
+    (total, replication, log, state)
+}
+
+/// What a stop of `follow_in` shows: batches, sequence and why it stopped.
+fn ended(total: &UpdateStats) -> (u64, i64, Option<StopReason>) {
+    (total.batches, total.sequence, total.stopped)
+}
+
+#[test]
+fn follow_finishes_the_batch_and_then_stops_when_requested() {
+    let dir = TempDir::new().unwrap();
+    let stop = Stop::new();
+    let asker = stop.clone();
+    let opts = FollowOpts {
+        max_diffs: 1,
+        stop,
+        ..FollowOpts::default()
+    };
+    let (total, .., state) = follow_in(dir.path(), &opts, Some(Box::new(move || asker.request())));
+    assert_eq!(ended(&total), (1, 101, Some(StopReason::Requested)));
+    assert_eq!(state.position().unwrap().sequence, 101);
+}
+
+#[test]
+fn a_time_limit_that_has_passed_applies_nothing() {
+    let dir = TempDir::new().unwrap();
+    let stop = Stop::new().with_max_runtime(Duration::ZERO);
+    let opts = FollowOpts {
+        stop: stop.clone(),
+        ..FollowOpts::default()
+    };
+    let (total, replication, mut log, mut state) = follow_in(dir.path(), &opts, None);
+    assert_eq!(ended(&total), (0, 100, Some(StopReason::TimeLimit)));
+    // An update stops the same way, and says why it did not reach the sequence it was asked for
+    let update = UpdateOpts {
+        stop,
+        ..UpdateOpts::default()
+    };
+    let total = state.update(&replication, &mut log, &update).unwrap();
+    assert_eq!(ended(&total), (0, 100, Some(StopReason::TimeLimit)));
+    // One that reaches its sequence has no reason
+    let total = state
+        .update(&replication, &mut log, &one_by_one(102))
+        .unwrap();
+    assert_eq!(ended(&total), (2, 102, None));
+}
+
+#[test]
+fn follow_waits_for_newer_diffs_until_the_time_limit() {
+    let dir = TempDir::new().unwrap();
+    // Long enough for the one batch to start before it, even on a slow machine
+    let opts = FollowOpts {
+        wait: Duration::from_millis(20),
+        stop: Stop::new().with_max_runtime(Duration::from_secs(1)),
+        ..FollowOpts::default()
+    };
+    let (total, ..) = follow_in(dir.path(), &opts, None);
+    // It applied all three diffs, then waited and ended at the limit, up to date
+    assert_eq!((total.diffs, total.sequence, total.stopped), (3, 103, None));
+}
+
+#[test]
+fn a_time_limit_that_passes_during_the_last_batch_ends_the_follow_up_to_date() {
+    let dir = TempDir::new().unwrap();
+    let stop = Stop::new().with_max_runtime(Duration::from_secs(1));
+    let watch = stop.clone();
+    let opts = FollowOpts {
+        stop,
+        ..FollowOpts::default()
+    };
+    let wait: Box<dyn Fn()> = Box::new(move || {
+        // The batch has every diff, and the limit passes before the loop looks again
+        while watch.reason().is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let (total, ..) = follow_in(dir.path(), &opts, Some(wait));
+    assert_eq!(ended(&total), (1, 103, None));
 }

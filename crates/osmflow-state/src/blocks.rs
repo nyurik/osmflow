@@ -43,7 +43,7 @@ pub(crate) trait Codec {
 
 /// Entries of tables of blocks, read as they are in a transaction: a read transaction's snapshot, or a write
 /// transaction's with the changes it has made.
-pub trait Snapshot {
+pub(crate) trait Snapshot {
     /// The values of the blocks `keys`, which are sorted, for those that exist.
     ///
     /// # Errors

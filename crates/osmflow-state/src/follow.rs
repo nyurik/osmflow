@@ -34,7 +34,7 @@ impl Default for FollowOpts {
 /// Applies the diffs after `sequence` one batch at a time with `update`, which applies the diffs of the
 /// [`UpdateOpts`] it is given and returns what it applied, and keeps doing it as the stream grows, until the data is
 /// up to date with [`FollowOpts::once`], or a stop is asked for through [`FollowOpts::stop`]. This is the loop of
-/// [`State::follow`](crate::State::follow), for data kept some other way.
+/// [`State::follow`](crate::State::follow).
 ///
 /// A stop is looked at before each batch and while waiting, so `update` always runs for a batch before the loop
 /// returns. The statistics returned add up the batches. [`UpdateStats::stopped`] says why a stop ended the loop,
@@ -43,7 +43,7 @@ impl Default for FollowOpts {
 ///
 /// # Errors
 /// If the stream's state cannot be read, or `update` fails.
-pub fn follow_with<E: From<OscError>>(
+pub(crate) fn follow_with<E: From<OscError>>(
     replication: &Replication,
     opts: &FollowOpts,
     sequence: i64,

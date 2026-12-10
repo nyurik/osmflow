@@ -6,13 +6,14 @@ use osmflow::{AreaRules, MemberType};
 use redb::WriteTransaction;
 
 use crate::blocks::Blocks;
+use crate::pairs::Pair;
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
 use crate::records::{
     Record, Records, RelationRecord, WayRecord, member_key, node_payload, relation_is_area,
     relation_payload, way_payload,
 };
-use crate::update::Moved;
-use crate::{Changes, Pair, StateStoreError, way_pairs};
+use crate::update::{Moved, way_pairs};
+use crate::{Changes, StateStoreError};
 
 /// What a batch's changes did to the objects that did not change themselves.
 pub(crate) struct Written {

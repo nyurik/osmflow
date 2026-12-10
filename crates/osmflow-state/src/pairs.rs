@@ -13,7 +13,7 @@ use crate::blocks::{BLOCK, Blocks, Codec, Snapshot, in_block};
 use crate::cursor::Cursor;
 
 /// A (key, ID) pair: a node and a way through it, or a member and a relation that has it.
-pub type Pair = (u64, u64);
+pub(crate) type Pair = (u64, u64);
 
 /// Pairs, coded: for each key, the step from the key before it (from the block's first ID for the first), the number
 /// of its IDs, and each ID as the step from the one before it.
@@ -62,18 +62,14 @@ impl Codec for Pairs {
 const CHUNK: usize = 1 << 22;
 
 /// A pair index: a `redb` table of the (key, ID) pairs, in blocks of 256 keys. The state has one for the ways through
-/// each node and one for the relations with each member; the reverse index of `osmflow-sync` is another, in a file of
-/// its own. The index does not decide what its keys and IDs are, or keep the table's other entries: callers do, in
+/// each node and one for the relations with each member. The index does not decide what its keys and IDs are, or keep the table's other entries: callers do, in
 /// their own transaction.
-pub struct PairIndex(Blocks<Pairs>);
+pub(crate) struct PairIndex(Blocks<Pairs>);
 
 impl PairIndex {
-    /// The keys of a block: the table has one entry for each 256 consecutive keys that have pairs.
-    pub const BLOCK: u64 = BLOCK;
-
     /// The index in the table named `name`.
     #[must_use]
-    pub const fn new(name: &'static str) -> Self {
+    pub(crate) const fn new(name: &'static str) -> Self {
         Self(Blocks::new(name))
     }
 
@@ -81,7 +77,7 @@ impl PairIndex {
     ///
     /// # Errors
     /// If `redb` fails to read, or a block is damaged.
-    pub fn lookup(
+    pub(crate) fn lookup(
         &self,
         snapshot: &impl Snapshot,
         keys: impl IntoIterator<Item = u64>,
@@ -93,7 +89,7 @@ impl PairIndex {
     ///
     /// # Errors
     /// If `redb` fails to read or write.
-    pub fn apply(
+    pub(crate) fn apply(
         &self,
         txn: &WriteTransaction,
         remove: &[Pair],
@@ -117,7 +113,7 @@ impl PairIndex {
     ///
     /// # Errors
     /// If reading a pair or writing the index fails.
-    pub fn fill(
+    pub(crate) fn fill(
         &self,
         db: &Database,
         pairs: impl Iterator<Item = io::Result<Pair>>,

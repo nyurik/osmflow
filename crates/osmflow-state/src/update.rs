@@ -8,7 +8,8 @@ use osmflow::osc::{self, Action, Change, Object, Replication, State, StateSource
 use osmflow::{Location, Timestamp};
 use tracing::warn;
 
-use crate::{Pair, StateStoreError, Stop, StopReason};
+use crate::pairs::Pair;
+use crate::{StateStoreError, Stop, StopReason};
 
 /// How to update.
 #[derive(Debug, Clone)]
@@ -49,7 +50,7 @@ pub struct UpdateStats {
     /// The sequence the data is now at.
     pub sequence: i64,
     /// Why the update ended before the last sequence it was to apply, if a stop was asked for; none if it got there.
-    /// [`follow`](crate::follow_with) sets it the same way, except when the time limit passes with the data up to
+    /// [`follow`](crate::State::follow) sets it the same way, except when the time limit passes with the data up to
     /// date.
     pub stopped: Option<StopReason>,
 }
@@ -150,7 +151,7 @@ impl Changes {
 
 /// The last sequence of the batch that starts at `next`: at most `max_diffs` of them, one at least, up to `latest`.
 #[must_use]
-pub fn batch_end(next: u64, latest: u64, max_diffs: u64) -> u64 {
+pub(crate) fn batch_end(next: u64, latest: u64, max_diffs: u64) -> u64 {
     latest.min(next + max_diffs.max(1) - 1)
 }
 
@@ -158,7 +159,7 @@ pub fn batch_end(next: u64, latest: u64, max_diffs: u64) -> u64 {
 ///
 /// # Errors
 /// If a diff or its state cannot be read.
-pub fn read_diffs(
+pub(crate) fn read_diffs(
     replication: &Replication,
     sequences: RangeInclusive<u64>,
 ) -> Result<(Changes, Option<State>), StateStoreError> {
@@ -216,7 +217,7 @@ pub(crate) fn put_location(
 ///
 /// # Errors
 /// If the store refuses a location.
-pub fn set_locations(
+pub(crate) fn set_locations(
     store: &mut impl NodeStore,
     changes: &Changes,
 ) -> Result<Vec<u64>, StateStoreError> {
@@ -228,7 +229,7 @@ pub fn set_locations(
 }
 
 /// The (node, way) pairs of way `id`; node IDs below 0, which only editors' files have, are left out.
-pub fn way_pairs(id: i64, nodes: &[i64]) -> impl Iterator<Item = Pair> + '_ {
+pub(crate) fn way_pairs(id: i64, nodes: &[i64]) -> impl Iterator<Item = Pair> + '_ {
     nodes
         .iter()
         .filter_map(move |&n| Some((u64::try_from(n).ok()?, id.cast_unsigned())))
@@ -241,7 +242,7 @@ pub fn way_pairs(id: i64, nodes: &[i64]) -> impl Iterator<Item = Pair> + '_ {
 /// # Errors
 /// If the stream ends before `sequence`, or has another time at it, so it is not the data's stream; or its state
 /// cannot be read.
-pub fn check_stream(
+pub(crate) fn check_stream(
     url: Option<&str>,
     sequence: u64,
     time: Option<Timestamp>,

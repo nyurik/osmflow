@@ -81,7 +81,7 @@ The tables of `state.redb`:
 * **`meta`**: the format, a random identity, the revision (1 after the import, one more per batch), the replication
   stream's URL, sequence and time, whether tags are kept, and the journal of a batch in progress.
 * **`node_ways`**: the ways through each node. **`member_relations`**: the relations that have each node, way or
-  relation as a member. Both are one [`PairIndex`].
+  relation as a member. Both are one pair index, stored in blocks of 256 keys.
 * **`ways`**: each way's node IDs and a flag byte whose bit 0 says its tags make it an area, by
   [`AreaRules::default`](https://docs.rs/osmflow/latest/osmflow/struct.AreaRules.html).
   **`relations`**: each relation's members, and the area flag, `type=multipolygon` or `type=boundary`.
@@ -104,7 +104,13 @@ There is no database to referee, so an update orders its writes to recover from 
 4. the sink's `apply` runs, reading the uncommitted transaction and the node file through `Batch::reader`, so it sees
    the state as it is after the batch; an error from it ends the update, and the transaction is dropped;
 5. the transaction is committed;
-6. `nodes.cache` is committed, stamped with the revision.
+6. `nodes.cache` is committed, stamped with the revision;
+7. a remote stream's cached diffs of the sequences before the batch's last are deleted
+   ([`Replication::prune_before`](https://docs.rs/osmflow/latest/osmflow/osc/struct.Replication.html#method.prune_before)),
+   which keeps the cache from growing by about 100 MB a day for the planet. The last sequence's state file stays, as
+   the next update checks the stream with it. A stream read from a local directory is never pruned: those are the
+   user's own files. A remote stream downloads again anything missing, so recovery after a crash needs no cached
+   file; a failure to prune is a warning, not an error.
 
 The next update begins by finishing what was left. A node file behind `state.redb` (a crash between 5 and 6) takes
 the missing locations from the diffs of the last batch, which the stream must still serve. A journal (a crash or an
@@ -138,5 +144,15 @@ pass, and `finish`. A builder made and finished without a file is an empty state
 updates fill with the creations of the diffs of a local replication directory, whatever their sequence numbers.
 
 The replication position of an import, from the file's header or found from its timestamp in the stream, is
-`replication_start`. The same crate holds what `osmflow-sync` shares with it: the update loop's `Stop` and
-`FollowOpts`, `follow_with`, `Changes`, the external `sort`, the `PairIndex`, and `pack_ids`.
+`replication_start`. `StateBuilder::id` is the identity the state will have, which a sink that follows it stores with
+the revision. A lost, damaged or mismatched state is not rebuilt from anything: it is imported again, and so is a sink
+that followed it.
+
+## Updating in a loop
+
+`State::follow` applies the diffs one batch at a time and keeps doing it as the stream grows, until the state is up to
+date with `FollowOpts::once`, or a `Stop` asks to stop: when its time limit passes, when any thread calls
+`Stop::request`, and with the `signals` feature on Ctrl+C, SIGTERM and SIGHUP (`Stop::on_signals`). A stop is looked at
+between batches, never in the middle of one. `UpdateStats::stopped` says why either ended early; a time limit that
+passes while the state is up to date, waiting for a newer diff, is how a follow ends when all went well.
+`State::tags` and `State::pending` say what the state keeps and whether a batch is left to finish.

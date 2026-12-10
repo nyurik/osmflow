@@ -8,17 +8,19 @@ use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use redb::{Database, ReadableDatabase as _};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::blocks::{ReadSnapshot, WriteSnapshot};
 use crate::files::{ID_KEY, NODES_FILE, STATE_FILE};
+use crate::follow::follow_with;
 use crate::meta::{self, FORMAT, Journal, Meta, Position};
 use crate::reader::Snap;
-use crate::update::{moved_nodes, put_location};
+use crate::update::{
+    batch_end, check_stream, moved_nodes, put_location, read_diffs, set_locations,
+};
 use crate::write::write_batch;
 use crate::{
-    Applied, Batch, FollowOpts, Reader, Sink, StateStoreError, UpdateError, UpdateOpts,
-    UpdateStats, batch_end, check_stream, follow_with, read_diffs, set_locations,
+    Applied, Batch, FollowOpts, Reader, Sink, StateStoreError, UpdateError, UpdateOpts, UpdateStats,
 };
 
 /// A complete current copy of OpenStreetMap's topology, in a directory of two files: `nodes.cache`, every node's
@@ -110,6 +112,19 @@ impl State {
         Ok(self.meta()?.position)
     }
 
+    /// Whether the state keeps the tags and metadata of ways, relations and tagged nodes, as its import chose.
+    #[must_use]
+    pub fn tags(&self) -> bool {
+        self.tags
+    }
+
+    /// Whether a batch was begun and not finished, as after a crash or a sink's error: the next
+    /// [`update`](Self::update) finishes it, and until then [`reader`](Self::reader) is an error.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
     /// A consistent snapshot of the state, cheap to make; it can be read from any thread, and does not change when an
     /// update later does, which needs `&mut self`, so no reader lives through one.
     ///
@@ -134,7 +149,8 @@ impl State {
     /// A batch is kept in this order: the diffs are read and merged and a journal of the batch is committed; the new
     /// node locations are written; the new records are written in one `redb` transaction, not yet committed; the
     /// sink gets the batch, and reads from the transaction through [`Batch::reader`]; the transaction is committed;
-    /// the node file is committed. A crash or an error before the transaction commits leaves the state before the
+    /// the node file is committed, and a remote stream's cached diffs before the batch's last sequence are deleted
+    /// ([`Replication::prune_before`]). A crash or an error before the transaction commits leaves the state before the
     /// batch, with the journal: the next update runs the batch again, after asking the sink whether it has it
     /// already. A crash between the two commits leaves the node file behind: the next update brings it up from the
     /// cached diffs.
@@ -194,7 +210,12 @@ impl State {
 
     /// Applies the diffs of `replication` one batch at a time, and keeps doing it as the stream grows, until the
     /// state is up to date with [`FollowOpts::once`], or a stop is asked for through [`FollowOpts::stop`]. Each batch
-    /// is [`update`](Self::update)'s; see [`follow_with`] for the loop.
+    /// is [`update`](Self::update)'s.
+    ///
+    /// A stop is looked at before each batch and while waiting, so a batch is always finished before the loop
+    /// returns. [`UpdateStats::stopped`] says why a stop ended the loop, except for the time limit passing while the
+    /// state is up to date, waiting for a newer diff: that is how a follow with a time limit ends when all went
+    /// well, as `once` does.
     ///
     /// # Errors
     /// As [`update`](Self::update).
@@ -317,6 +338,11 @@ impl State {
         self.crash_point(5)?;
         self.store.commit(revision).map_err(StateStoreError::from)?;
         self.pending = false;
+        // The batch is whole, so a remote stream's cache needs its diffs no more, but the state file of the last, which
+        // the next update checks the stream with; a failure leaves files, not wrong data
+        if let Err(error) = replication.prune_before(last) {
+            warn!(%error, sequence = last, "could not prune the diff cache");
+        }
         debug!(
             secs = t.elapsed().as_secs_f32(),
             moved_nodes = moved.len(),
