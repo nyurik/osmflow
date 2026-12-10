@@ -14,9 +14,10 @@ pub trait Sink {
     type Error: Error + Send + Sync + 'static;
 
     /// The last batch this sink has committed, if it knows. The state asks once in each update that has work to do
-    /// or an unfinished batch to run again: it refuses a sink that follows another state or is out of step, and skips
-    /// the unfinished batch if the sink has it. A sink that cannot tell returns none, and is sent an unfinished batch
-    /// again.
+    /// or an unfinished batch to run again: it refuses a sink that follows another state or is out of step (not at the
+    /// state's revision and sequence), and skips the unfinished batch if the sink has it, which is when the sink's
+    /// revision and sequence are the unfinished batch's. A sink that cannot tell returns none, and is sent an
+    /// unfinished batch again.
     ///
     /// # Errors
     /// If the sink cannot be read.
@@ -36,19 +37,27 @@ pub trait Sink {
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), Self::Error>;
 }
 
-/// What a sink has committed: the batch's revision, and the state it is of, so a sink cannot be mixed up with another
-/// state's or an earlier import's. A sink stores both from the [`Batch`] it commits.
+/// What a sink has committed: the batch's revision and last sequence, and the state it is of, so a sink cannot be
+/// mixed up with another state's or an earlier import's. A sink stores all three from the [`Batch`] it commits, in
+/// the same commit as the batch's data.
+///
+/// The sequence is needed besides the revision: copies of a state directory share the identity, and where their
+/// batches end depends on [`UpdateOpts::max_diffs`](crate::UpdateOpts::max_diffs), so two copies can reach one
+/// revision at different sequences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied {
     /// The identity of the state ([`Batch::id`]).
     pub id: i64,
     /// The revision of the batch ([`Batch::revision`]).
     pub revision: u64,
+    /// The last sequence of the batch ([`Batch::sequences`] ends at it).
+    pub sequence: u64,
 }
 
 /// The changes of one batch of diffs, with the state as it is after them.
 pub struct Batch<'a> {
-    /// The state's identity, which an import makes and updates keep: a sink stores it with [`revision`](Self::revision).
+    /// The state's identity, which an import makes and updates keep: a sink stores it with
+    /// [`revision`](Self::revision) and the end of [`sequences`](Self::sequences).
     pub id: i64,
     /// The state's revision after this batch: the import is 1, and each batch adds one.
     pub revision: u64,

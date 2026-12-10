@@ -242,8 +242,7 @@ impl State {
     ) -> Result<(), UpdateError<S::Error>> {
         let meta = self.meta()?;
         let revision = meta.position.revision;
-        let journal_revision = meta.journal.as_ref().map(|j| j.revision);
-        let has = sink_has_batch(applied, meta.position.id, revision, journal_revision)?;
+        let has = sink_has_batch(applied, &meta.position, meta.journal.as_ref())?;
         if !self.pending {
             return Ok(());
         }
@@ -390,29 +389,35 @@ impl State {
 }
 
 /// Whether the sink already has the batch a crash left unfinished, from what it says it has applied; an error if it
-/// follows another state or is not at the state's revision, or at its unfinished batch's.
-fn sink_has_batch(
+/// follows another state, or is at neither the state's revision and sequence nor its unfinished batch's. The sequence
+/// matters as well as the revision: copies of a state reach one revision at different sequences if their batches are
+/// of different sizes.
+pub(crate) fn sink_has_batch(
     applied: Option<Applied>,
-    id: i64,
-    revision: u64,
-    journal: Option<u64>,
+    at: &Position,
+    journal: Option<&Journal>,
 ) -> Result<bool, SinkCheckError> {
     let Some(applied) = applied else {
         return Ok(false);
     };
-    if applied.id != id {
+    if applied.id != at.id {
         return Err(SinkCheckError::OfOtherState {
             sink: applied.id,
-            state: id,
+            state: at.id,
         });
     }
-    match journal {
-        Some(j) if applied.revision == j => Ok(true),
-        _ if applied.revision == revision => Ok(false),
-        _ => Err(SinkCheckError::OutOfStep {
+    let sink = (applied.revision, applied.sequence);
+    if journal.is_some_and(|j| sink == (j.revision, j.last)) {
+        Ok(true)
+    } else if sink == (at.revision, at.sequence) {
+        Ok(false)
+    } else {
+        Err(SinkCheckError::OutOfStep {
             sink: applied.revision,
-            state: revision,
-            journal,
-        }),
+            sink_sequence: applied.sequence,
+            state: at.revision,
+            state_sequence: at.sequence,
+            journal: journal.map(|j| (j.revision, j.first..=j.last)),
+        })
     }
 }

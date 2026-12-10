@@ -12,11 +12,12 @@ use crate::db::{self, DbState, Table};
 use crate::{SyncError, TableLayout};
 
 /// A database that follows a state: a [`Sink`] that writes each batch the state applies into the `osm` tables, in one
-/// transaction that commits before the state does, with the state's identity and revision in `osm.state`. From
-/// [`Mirror::sink`](crate::Mirror::sink).
+/// transaction that commits before the state does, with the state's identity, revision and sequence in `osm.state`.
+/// From [`Mirror::sink`](crate::Mirror::sink).
 ///
-/// [`applied`](Sink::applied) reads that identity and revision, so a state that finds the database at its own
-/// revision or at its unfinished batch's goes on from there, and one that finds another state's database refuses it.
+/// [`applied`](Sink::applied) reads that identity, revision and sequence, so a state that finds the database at its
+/// own revision and sequence or at its unfinished batch's goes on from there, and one that finds another state's
+/// database refuses it.
 /// A batch received again is not applied again: the state skips what the database has.
 ///
 /// The connection keeps the temporary tables a batch copies its rows into.
@@ -43,6 +44,7 @@ impl Sink for PgSink {
         Ok(Some(Applied {
             id: state.id,
             revision: state.rev.cast_unsigned(),
+            sequence: state.sequence.cast_unsigned(),
         }))
     }
 

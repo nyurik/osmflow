@@ -146,7 +146,7 @@ fn follow_for_twenty_minutes() -> Result<(), Box<dyn std::error::Error>> {
 ## The state and the database after a crash, and when they are lost
 
 The database commits a batch before the state does, in the order the state's update documents. `osm.state` holds the
-identity of the state the database follows and the revision of the last batch applied, which [`PgSink`] gives the state
+identity of the state the database follows and the revision and sequence of the last batch applied, committed in the batch's transaction, which [`PgSink`] gives the state
 when it asks.
 
 * **A crash between the two commits** leaves the database a batch ahead of the state. The next update sees that the

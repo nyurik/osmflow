@@ -17,7 +17,8 @@ use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
 use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
-use crate::meta::{Journal, write_journal};
+use crate::meta::{Journal, Position, write_journal};
+use crate::state::sink_has_batch;
 use crate::{
     Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
     Reader, ReplicationStart, Sink, SinkCheckError, State, StateBuilder, StateStoreError, Stop,
@@ -108,6 +109,7 @@ impl Sink for Log {
         self.applied = Some(Applied {
             id: batch.id,
             revision: batch.revision,
+            sequence: *batch.sequences.end(),
         });
         if let Some(after) = &self.after {
             after();
@@ -939,6 +941,7 @@ impl Sink for Reading {
         self.applied = Some(Applied {
             id: batch.id,
             revision: batch.revision,
+            sequence: *batch.sequences.end(),
         });
         Ok(())
     }
@@ -989,6 +992,7 @@ fn a_sink_of_another_state_or_out_of_step_is_refused() {
         Some(Applied {
             id: id ^ 1,
             revision: 1,
+            sequence: 100,
         })
     });
     assert!(
@@ -996,19 +1000,155 @@ fn a_sink_of_another_state_or_out_of_step_is_refused() {
         "{other}"
     );
     let ahead = update_with(&dir.path().join("b"), |id| {
-        Some(Applied { id, revision: 5 })
+        Some(Applied {
+            id,
+            revision: 5,
+            sequence: 105,
+        })
     });
     assert!(
         matches!(
             ahead,
             SinkCheckError::OutOfStep {
                 sink: 5,
+                sink_sequence: 105,
                 state: 1,
+                state_sequence: 100,
                 journal: None
             }
         ),
         "{ahead}"
     );
+}
+
+/// The position `sink_has_batch` checks against: the state at `revision` and `sequence`.
+fn at(revision: u64, sequence: u64) -> Position {
+    Position {
+        id: 7,
+        url: None,
+        sequence,
+        timestamp: None,
+        revision,
+    }
+}
+
+fn applied(revision: u64, sequence: u64) -> Option<Applied> {
+    Some(Applied {
+        id: 7,
+        revision,
+        sequence,
+    })
+}
+
+/// A journal of the batch that makes revision `revision` of the diffs `first..=last`.
+fn journal(revision: u64, first: u64, last: u64) -> Journal {
+    Journal {
+        revision,
+        first,
+        last,
+        old: Vec::new(),
+    }
+}
+
+#[test]
+fn a_sink_is_in_step_only_at_the_revision_and_sequence_of_the_state_or_its_unfinished_batch() {
+    let batch = journal(3, 102, 103);
+    // Nothing known, nothing to skip
+    assert!(!sink_has_batch(None, &at(2, 101), None).unwrap());
+    // At the state, with or without an unfinished batch the sink has not got
+    assert!(!sink_has_batch(applied(2, 101), &at(2, 101), None).unwrap());
+    assert!(!sink_has_batch(applied(2, 101), &at(2, 101), Some(&batch)).unwrap());
+    // At the unfinished batch's revision and last sequence
+    assert!(sink_has_batch(applied(3, 103), &at(2, 101), Some(&batch)).unwrap());
+    // Another state
+    assert!(matches!(
+        sink_has_batch(
+            Some(Applied {
+                id: 8,
+                revision: 2,
+                sequence: 101
+            }),
+            &at(2, 101),
+            None
+        ),
+        Err(SinkCheckError::OfOtherState { sink: 8, state: 7 })
+    ));
+    // The same identity and revision, but another sequence: a copy of the state with other batches
+    let err = sink_has_batch(applied(2, 101), &at(2, 103), None).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SinkCheckError::OutOfStep {
+                sink: 2,
+                sink_sequence: 101,
+                state: 2,
+                state_sequence: 103,
+                journal: None
+            }
+        ),
+        "{err}"
+    );
+    // The unfinished batch's revision, but not its last sequence
+    let err = sink_has_batch(applied(3, 102), &at(2, 101), Some(&batch)).unwrap_err();
+    assert!(
+        matches!(&err, SinkCheckError::OutOfStep { journal: Some((3, s)), .. } if *s == (102..=103)),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("sequence 102), but the state is at 2 (sequence 101) and its unfinished batch is revision 3, sequences 102..=103"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_sink_of_a_copy_of_the_state_that_reached_the_revision_by_other_batches_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (replication, _, mut one) = started(&dir.path().join("one"), true);
+    // A copy of the state as imported: the same identity
+    let copy = dir.path().join("copy");
+    fs::create_dir_all(&copy).unwrap();
+    for entry in fs::read_dir(state_dir(&dir.path().join("one"))).unwrap() {
+        let file = entry.unwrap().path();
+        fs::copy(&file, copy.join(file.file_name().unwrap())).unwrap();
+    }
+    let mut other = State::open(&copy).unwrap();
+    assert_eq!(one.position().unwrap().id, other.position().unwrap().id);
+
+    // Both reach revision 2: one with the diff 101, the other with 101..=102
+    let mut sink = Log::default();
+    one.update(&replication, &mut sink, &one_by_one(101))
+        .unwrap();
+    let merged = UpdateOpts {
+        max_diffs: 2,
+        until: Some(102),
+        ..UpdateOpts::default()
+    };
+    other
+        .update(&replication, &mut Log::default(), &merged)
+        .unwrap();
+    assert_eq!(one.position().unwrap().revision, 2);
+    assert_eq!(other.position().unwrap().revision, 2);
+    assert_eq!(sink.applied.unwrap().sequence, 101);
+
+    // The sink of the first is at revision 2 of the identity, but not at where the copy is: it would miss the diff 102
+    let err = other
+        .update(&replication, &mut sink, &UpdateOpts::default())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            UpdateError::SinkCheck(SinkCheckError::OutOfStep {
+                sink: 2,
+                sink_sequence: 101,
+                state: 2,
+                state_sequence: 102,
+                journal: None
+            })
+        ),
+        "{err}"
+    );
+    assert_eq!(sink.revisions, [2], "nothing more was sent");
 }
 
 #[test]
@@ -1017,7 +1157,11 @@ fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() 
     let (replication, _, mut state) = started_until(dir.path(), 102);
     let id = state.position().unwrap().id;
     let mut behind = Log {
-        applied: Some(Applied { id, revision: 1 }),
+        applied: Some(Applied {
+            id,
+            revision: 1,
+            sequence: 100,
+        }),
         ..Log::default()
     };
     let err = state
@@ -1028,7 +1172,9 @@ fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() 
             err,
             UpdateError::SinkCheck(SinkCheckError::OutOfStep {
                 sink: 1,
+                sink_sequence: 100,
                 state: 3,
+                state_sequence: 102,
                 journal: None
             })
         ),
@@ -1038,7 +1184,11 @@ fn a_sink_two_revisions_behind_is_refused_and_one_that_cannot_tell_is_trusted() 
     // Nothing to do is not checked: the sink is only asked when there is work
     let mut blind = Log {
         blind: true,
-        applied: Some(Applied { id, revision: 1 }),
+        applied: Some(Applied {
+            id,
+            revision: 1,
+            sequence: 100,
+        }),
         ..Log::default()
     };
     let none = state

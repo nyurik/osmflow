@@ -36,10 +36,11 @@ impl Sink for CountWays {
 
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
         self.ways += (batch.changes.ways().len() + batch.moved_ways.len()) as u64;
-        // A sink with a database commits these with its changes
+        // A sink with a database commits these three with its changes, in one transaction
         self.done = Some(Applied {
             id: batch.id,
             revision: batch.revision,
+            sequence: *batch.sequences.end(),
         });
         Ok(())
     }
@@ -118,9 +119,13 @@ error before 5) is run again: the old locations go back into the node file, and 
 sink too, unless `Sink::applied` says the sink has it. So a sink must accept a batch twice. Until the next `update`
 finishes the batch, `State::reader` is an error (`Interrupted`).
 
-`Sink::applied` gives the identity and revision the sink committed last. The state asks once per update that has work
-or a journal, and refuses a sink that follows another state or is out of step: at the state's revision, or at the
-journal's. A sink that returns none is trusted. A node file of another import, ahead of `state.redb` or more than one
+`Sink::applied` gives the identity, revision and sequence the sink committed last: a sink stores all three, committed
+with the batch's data, from `Batch::id`, `Batch::revision` and the end of `Batch::sequences`. The state asks once per
+update that has work or a journal, and refuses a sink that follows another state or is out of step: at the state's
+revision and sequence, or, if the sink has the unfinished batch, at the journal's revision and last sequence. The
+sequence is checked as well as the revision because copies of a state directory share the identity, and where their
+batches end depends on `max_diffs`: two copies can reach one revision at different sequences, and a sink moved from
+one to the other would otherwise miss diffs without a word. A sink that returns none is trusted. A node file of another import, ahead of `state.redb` or more than one
 revision behind it, a journal that is not the next revision's, or a format this version does not read, is an error
 that an import again fixes: nothing is rebuilt from anything else.
 

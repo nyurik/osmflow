@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use osmflow::nodes::NodeStoreError;
@@ -213,24 +214,36 @@ pub enum SinkCheckError {
         /// The state's identity.
         state: i64,
     },
-    /// The sink is at a revision the next batch does not follow.
+    /// The sink is not where the next batch follows: its revision and sequence are not the state's, nor those of the
+    /// batch a crash left unfinished.
     #[error(
-        "the sink is at revision {sink}, but the state is at {state}{}; the sink is out of step",
-        unfinished(*.journal)
+        "the sink is at revision {sink} (sequence {sink_sequence}), but the state is at {state} (sequence \
+         {state_sequence}){}; the sink is out of step",
+        unfinished(.journal.as_ref())
     )]
     OutOfStep {
         /// The revision the sink has.
         sink: u64,
+        /// The last sequence the sink has.
+        sink_sequence: u64,
         /// The state's revision.
         state: u64,
-        /// The revision of the batch a crash left unfinished, if one is.
-        journal: Option<u64>,
+        /// The state's last sequence.
+        state_sequence: u64,
+        /// The revision and sequences of the batch a crash left unfinished, if one is.
+        journal: Option<(u64, RangeInclusive<u64>)>,
     },
 }
 
 /// How a message names the batch a crash left unfinished, if one is.
-fn unfinished(journal: Option<u64>) -> String {
-    journal.map_or_else(String::new, |j| format!(" and its unfinished batch is {j}"))
+fn unfinished(journal: Option<&(u64, RangeInclusive<u64>)>) -> String {
+    journal.map_or_else(String::new, |(revision, sequences)| {
+        format!(
+            " and its unfinished batch is revision {revision}, sequences {}..={}",
+            sequences.start(),
+            sequences.end()
+        )
+    })
 }
 
 /// How the messages name a stream.

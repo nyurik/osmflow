@@ -87,7 +87,8 @@ fn import_and_update_as(url: &str, tables: TableLayout) {
         mirror.sink().unwrap().applied().unwrap(),
         Some(Applied {
             id: at.id,
-            revision: 1
+            revision: 1,
+            sequence: at.sequence
         })
     );
     assert_eq!(mirror.state().unwrap().id, at.id);
