@@ -17,8 +17,6 @@ mod sort;
 mod state;
 mod stop;
 #[cfg(test)]
-mod testing;
-#[cfg(test)]
 mod tests;
 mod update;
 mod write;

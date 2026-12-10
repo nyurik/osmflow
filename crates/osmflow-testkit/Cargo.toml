@@ -9,8 +9,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-# Only `osmflow::varint`: a dependency of osmflow's own dev-dependencies is a cycle Cargo allows
-osmflow = { workspace = true, default-features = false }
+# `osmflow::varint`, and the replication stream the fixtures are written as: a dependency of osmflow's own dev-dependencies is a cycle Cargo allows
+osmflow = { workspace = true, default-features = false, features = ["osc"] }
 
 [lints]
 workspace = true

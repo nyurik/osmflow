@@ -7,18 +7,25 @@
     reason = "a protobuf encoder reinterprets integers on purpose"
 )]
 
+#![allow(
+    missing_docs,
+    clippy::must_use_candidate,
+    clippy::return_self_not_must_use,
+    reason = "fixtures that tests build from by name: a node, a way, a relation"
+)]
+
 use std::fmt::Write as _;
 use std::path::Path;
 
 use osmflow::osc::{Replication, sequence_path};
 use osmflow::{MemberType, Timestamp};
-use osmflow_testkit::{Msg, deltas, file, raw_blob, state_text, write_files};
+use crate::{Msg, deltas, file, raw_blob, state_text, write_files};
 
 type Tags = Vec<(&'static str, &'static str)>;
 
 /// A node, way or relation, with its version: its other metadata follows from the version.
 #[derive(Debug, Clone)]
-pub(crate) enum Obj {
+pub enum Obj {
     Node {
         id: i64,
         loc: (i32, i32),
@@ -39,7 +46,7 @@ pub(crate) enum Obj {
     },
 }
 
-pub(crate) fn node(id: i64, lat: i32, lon: i32) -> Obj {
+pub fn node(id: i64, lat: i32, lon: i32) -> Obj {
     Obj::Node {
         id,
         loc: (lat * 1_000_000, lon * 1_000_000),
@@ -48,7 +55,7 @@ pub(crate) fn node(id: i64, lat: i32, lon: i32) -> Obj {
     }
 }
 
-pub(crate) fn way(id: i64, refs: &[i64]) -> Obj {
+pub fn way(id: i64, refs: &[i64]) -> Obj {
     Obj::Way {
         id,
         refs: refs.to_vec(),
@@ -57,7 +64,7 @@ pub(crate) fn way(id: i64, refs: &[i64]) -> Obj {
     }
 }
 
-pub(crate) fn rel(id: i64, members: &[(MemberType, i64, &'static str)]) -> Obj {
+pub fn rel(id: i64, members: &[(MemberType, i64, &'static str)]) -> Obj {
     Obj::Rel {
         id,
         members: members.to_vec(),
@@ -67,7 +74,7 @@ pub(crate) fn rel(id: i64, members: &[(MemberType, i64, &'static str)]) -> Obj {
 }
 
 impl Obj {
-    pub(crate) fn tag(mut self, k: &'static str, v: &'static str) -> Self {
+    pub fn tag(mut self, k: &'static str, v: &'static str) -> Self {
         match &mut self {
             Self::Node { tags, .. } | Self::Way { tags, .. } | Self::Rel { tags, .. } => {
                 tags.push((k, v));
@@ -76,7 +83,7 @@ impl Obj {
         self
     }
 
-    pub(crate) fn ver(mut self, version: i32) -> Self {
+    pub fn ver(mut self, version: i32) -> Self {
         match &mut self {
             Self::Node { v, .. } | Self::Way { v, .. } | Self::Rel { v, .. } => *v = version,
         }
@@ -187,7 +194,7 @@ fn pbf_object(o: &Obj, strings: &mut Strings) -> Msg {
 
 /// A PBF file of `objects`, sorted by type and ID, whose header gives the replication `sequence`, if any. The nodes,
 /// the ways and the relations are a block each.
-pub(crate) fn pbf(objects: &[Obj], sequence: Option<i64>) -> Vec<u8> {
+pub fn pbf(objects: &[Obj], sequence: Option<i64>) -> Vec<u8> {
     let mut header = Msg::default();
     header
         .bytes(4, b"OsmSchema-V0.6")
@@ -220,7 +227,7 @@ pub(crate) fn pbf(objects: &[Obj], sequence: Option<i64>) -> Vec<u8> {
 
 /// What a diff does to an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Do {
+pub enum Do {
     Create,
     Modify,
     Delete,
@@ -272,11 +279,11 @@ fn xml(action: Do, o: &Obj) -> String {
 }
 
 /// The sequences the diffs of a stream are written at: the first diff, and then each next.
-pub(crate) type Diff<'a> = &'a [(Do, Obj)];
+pub type Diff<'a> = &'a [(Do, Obj)];
 
 /// Writes a local replication stream into `dir` whose diffs are `diffs`, the first of them diff `first`, each state a
 /// minute after the one before, and returns it.
-pub(crate) fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
+pub fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
     let mut files = Vec::new();
     for (sequence, diff) in (first..).zip(diffs) {
         let path = sequence_path(sequence);

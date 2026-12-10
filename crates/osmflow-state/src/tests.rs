@@ -1,4 +1,4 @@
-//! The state's behavior, on small files described in [`crate::testing`].
+//! The state's behavior, on small files described in `osmflow_testkit`.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -13,10 +13,10 @@ use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
 use redb::{Database, TableDefinition};
+use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
 use tempfile::TempDir;
 
 use crate::meta::{Journal, write_journal};
-use crate::testing::{Do, Obj, node, pbf, rel, stream, way};
 use crate::{
     Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
     Reader, ReplicationStart, Sink, SinkError, State, StateBuilder, StateStoreError, Stop,

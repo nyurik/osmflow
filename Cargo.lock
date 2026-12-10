@@ -1378,6 +1378,7 @@ dependencies = [
  "crossbeam-channel",
  "osmflow",
  "osmflow-state",
+ "osmflow-testkit",
  "percent-encoding",
  "postgres",
  "rustls",

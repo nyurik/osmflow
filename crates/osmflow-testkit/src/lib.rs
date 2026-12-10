@@ -6,6 +6,9 @@ use std::path::Path;
 
 use osmflow::varint;
 
+mod fixtures;
+pub use fixtures::*;
+
 /// A protobuf message being written.
 #[derive(Default)]
 pub struct Msg(pub Vec<u8>);
