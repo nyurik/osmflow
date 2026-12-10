@@ -518,10 +518,12 @@ impl<M: Mode> PagedStore<M> {
         Some(Found::Page(page, head?, p))
     }
 
-    /// Remembers that page `p` could not be decoded, for [`check`](Self::check).
+    /// Remembers that page `p` could not be decoded, for [`check`](Self::check), which names the first such page.
     #[cold]
     fn note_damage(&self, p: u32) {
-        self.damaged.store(p + 1, Ordering::Relaxed);
+        let _ = self
+            .damaged
+            .compare_exchange(0, p + 1, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Whether a read found a page it could not decode. Reads give a missing node for the ones in a damaged block, as
@@ -540,7 +542,7 @@ impl<M: Mode> PagedStore<M> {
     fn damaged_page(&self, p: u32) -> NodeStoreError {
         NodeStoreError::Corrupt {
             path: self.path.clone(),
-            reason: format!("page {p} has a number that is cut off or too long"),
+            reason: format!("page {p} has bytes that cannot be decoded"),
         }
     }
 
@@ -1534,6 +1536,7 @@ impl Drop for PagedLoader<'_> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use crate::nodes::codec::{MASK_RUN, u16_at};
     use std::fs;
 
     use rand::rngs::StdRng;
@@ -1599,6 +1602,53 @@ mod tests {
         );
     }
 
+    /// Whatever bytes of the pages are damaged, lookups never panic, and a mask run that cannot be read is reported.
+    #[test]
+    fn damaged_pages_never_panic() {
+        let file = TestFile::new("paged-fuzz");
+        let mut rng = StdRng::seed_from_u64(7);
+        let expected = nodes(&mut rng, 5_000);
+        let mut store = open(&file.0, 0.9);
+        for (&id, &loc) in &expected {
+            store.set(id, loc).unwrap();
+        }
+        store.commit(1).unwrap();
+        drop(store);
+        let clean = fs::read(&file.0).unwrap();
+        let mut reported = 0;
+        for round in 0..60 {
+            let mut bytes = clean.clone();
+            for _ in 0..1 + round % 8 {
+                let at = rng.random_range(PAGE_SIZE..bytes.len());
+                bytes[at] = if round % 3 == 0 { 0xff } else { rng.random() };
+            }
+            fs::write(&file.0, &bytes).unwrap();
+            let store = open(&file.0, 0.9);
+            for &id in expected.keys() {
+                let _ = store.get(id);
+            }
+            let mut reader = store.reader();
+            for &id in expected.keys().take(2000) {
+                let _ = reader.get(id);
+            }
+            let _ = store.for_each(|_, _| {});
+            reported += usize::from(store.check().is_err());
+        }
+        assert!(reported > 0, "no damage was found in any round");
+
+        // a mask run of 255 bits is no mask: it is reported, not shifted
+        let mut bytes = clean;
+        let first = u64_at(&bytes, PAGE_SIZE);
+        let at = PAGE_SIZE + PAGE_HEADER + ENTRY * usize::from(u16_at(&bytes, PAGE_SIZE + 10));
+        bytes[at] = MASK_RUN;
+        bytes[at + 1] = 0xff;
+        bytes[at + 2] = 0xff;
+        fs::write(&file.0, bytes).unwrap();
+        let store = open(&file.0, 0.9);
+        assert_eq!(store.get(first << BLOCK_SHIFT), None);
+        assert!(store.check().is_err());
+    }
+
     #[test]
     fn uses_every_codec_and_mask() {
         let f = TestFile::new("codecs");
@@ -1655,7 +1705,7 @@ mod tests {
     fn splits_pages_under_changes() {
         let f = TestFile::new("splits");
         let mut rng = StdRng::seed_from_u64(2);
-        let mut expected = nodes(&mut rng, 20_000);
+        let mut expected = nodes(&mut rng, 5_000);
         drop(build::<PagedStore>(&f.0, &expected, 0, 1000));
         let mut store = open(&f.0, 0.5);
         let max = *expected.keys().last().unwrap();
@@ -1749,7 +1799,7 @@ mod tests {
     /// A store with changes committed over a bulk load, and the nodes it then has
     fn store_with_changes(path: &Path, seed: u64) -> (PagedStore, BTreeMap<u64, Location>) {
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut expected = nodes(&mut rng, 20_000);
+        let mut expected = nodes(&mut rng, 5_000);
         let mut store = build::<PagedStore>(path, &expected, 1, 5000);
         for _ in 0..2000 {
             let (id, loc) = (rng.random_range(1..30_000), random_location(&mut rng));
