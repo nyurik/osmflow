@@ -4,8 +4,8 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Instant;
 
-use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
+use osmflow::nodes::{NodeStoreError, PagedStore};
 use osmflow::osc::Replication;
 use redb::{Database, ReadableDatabase as _};
 use tracing::{debug, info, warn};
@@ -48,8 +48,8 @@ impl State {
     ///
     /// # Errors
     /// If a file is missing, an import did not finish, the files are of different imports, one is restored from a
-    /// backup, `state.redb` is in another format or damaged, or another process or state has them open. An import
-    /// again makes them.
+    /// backup, or `state.redb` is in another format or damaged. An import again makes them. If one of the files is
+    /// open in another process or state, it is [`FilesError::InUse`].
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StateStoreError> {
         let dir = dir.as_ref();
         let (db_path, nodes_path) = (dir.join(STATE_FILE), dir.join(NODES_FILE));
@@ -58,7 +58,13 @@ impl State {
                 return Err(FilesError::Missing(path.clone()).into());
             }
         }
-        let db = Database::open(&db_path)?;
+        let db = match Database::open(&db_path) {
+            Ok(db) => db,
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
+                return Err(FilesError::InUse(db_path).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let Some((format, meta)) = meta::read(&db)? else {
             return Err(FilesError::NotImported(db_path).into());
         };
@@ -69,7 +75,11 @@ impl State {
             }
             .into());
         }
-        let store = PagedStore::open(&nodes_path)?;
+        let store = match PagedStore::open(&nodes_path) {
+            Ok(store) => store,
+            Err(NodeStoreError::Locked(path)) => return Err(FilesError::InUse(path).into()),
+            Err(e) => return Err(e.into()),
+        };
         let state = meta.position.id;
         let nodes = store
             .metadata()

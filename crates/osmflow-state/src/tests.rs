@@ -796,6 +796,30 @@ fn a_state_holds_its_node_file_locked_until_it_is_dropped() {
     Database::open(state_files.join("state.redb")).unwrap();
 }
 
+#[test]
+fn a_state_open_elsewhere_is_in_use() {
+    let dir = TempDir::new().unwrap();
+    let state_files = state_dir(dir.path());
+    let (_, _, state) = started(dir.path(), true);
+    // `state.redb` is held by the open state
+    let err = State::open(&state_files).err().unwrap();
+    assert!(
+        matches!(err, StateStoreError::Files(FilesError::InUse(_))),
+        "{err}"
+    );
+    drop(state);
+    // `state.redb` is free, but the node file is held by a store of another process
+    let nodes_path = state_files.join("nodes.cache");
+    let nodes = PagedStore::open(&nodes_path).unwrap();
+    let err = State::open(&state_files).err().unwrap();
+    assert!(
+        matches!(&err, StateStoreError::Files(FilesError::InUse(path)) if *path == nodes_path),
+        "{err}"
+    );
+    drop(nodes);
+    State::open(&state_files).unwrap();
+}
+
 fn meta_table() -> TableDefinition<'static, &'static str, &'static [u8]> {
     TableDefinition::new("meta")
 }

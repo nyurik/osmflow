@@ -66,6 +66,9 @@ pub enum FilesError {
     /// `state.redb` has no record of an import that finished.
     #[error("the import into {path} did not finish; import again", path = .0.display())]
     NotImported(PathBuf),
+    /// The file is open in another process, or in another state of this process: close that one first.
+    #[error("{path} is open in another process or state", path = .0.display())]
+    InUse(PathBuf),
     /// `state.redb` is in another format than this version reads.
     #[error("state.redb has format {found}, but this osmflow-state reads {expected}; import again")]
     Format {
