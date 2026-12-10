@@ -1032,12 +1032,12 @@ fn at(revision: u64, sequence: u64) -> Position {
     }
 }
 
-fn applied(revision: u64, sequence: u64) -> Option<Applied> {
-    Some(Applied {
+fn applied(revision: u64, sequence: u64) -> Applied {
+    Applied {
         id: 7,
         revision,
         sequence,
-    })
+    }
 }
 
 /// A journal of the batch that makes revision `revision` of the diffs `first..=last`.
@@ -1056,10 +1056,10 @@ fn a_sink_is_in_step_only_at_the_revision_and_sequence_of_the_state_or_its_unfin
     // Nothing known, nothing to skip
     assert!(!sink_has_batch(None, &at(2, 101), None).unwrap());
     // At the state, with or without an unfinished batch the sink has not got
-    assert!(!sink_has_batch(applied(2, 101), &at(2, 101), None).unwrap());
-    assert!(!sink_has_batch(applied(2, 101), &at(2, 101), Some(&batch)).unwrap());
+    assert!(!sink_has_batch(Some(applied(2, 101)), &at(2, 101), None).unwrap());
+    assert!(!sink_has_batch(Some(applied(2, 101)), &at(2, 101), Some(&batch)).unwrap());
     // At the unfinished batch's revision and last sequence
-    assert!(sink_has_batch(applied(3, 103), &at(2, 101), Some(&batch)).unwrap());
+    assert!(sink_has_batch(Some(applied(3, 103)), &at(2, 101), Some(&batch)).unwrap());
     // Another state
     assert!(matches!(
         sink_has_batch(
@@ -1074,7 +1074,7 @@ fn a_sink_is_in_step_only_at_the_revision_and_sequence_of_the_state_or_its_unfin
         Err(SinkCheckError::OfOtherState { sink: 8, state: 7 })
     ));
     // The same identity and revision, but another sequence: a copy of the state with other batches
-    let err = sink_has_batch(applied(2, 101), &at(2, 103), None).unwrap_err();
+    let err = sink_has_batch(Some(applied(2, 101)), &at(2, 103), None).unwrap_err();
     assert!(
         matches!(
             err,
@@ -1089,7 +1089,7 @@ fn a_sink_is_in_step_only_at_the_revision_and_sequence_of_the_state_or_its_unfin
         "{err}"
     );
     // The unfinished batch's revision, but not its last sequence
-    let err = sink_has_batch(applied(3, 102), &at(2, 101), Some(&batch)).unwrap_err();
+    let err = sink_has_batch(Some(applied(3, 102)), &at(2, 101), Some(&batch)).unwrap_err();
     assert!(
         matches!(&err, SinkCheckError::OutOfStep { journal: Some((3, s)), .. } if *s == (102..=103)),
         "{err}"
@@ -1104,14 +1104,17 @@ fn a_sink_is_in_step_only_at_the_revision_and_sequence_of_the_state_or_its_unfin
 #[test]
 fn a_sink_of_a_copy_of_the_state_that_reached_the_revision_by_other_batches_is_refused() {
     let dir = TempDir::new().unwrap();
-    let (replication, _, mut one) = started(&dir.path().join("one"), true);
+    let (replication, _, one) = started(&dir.path().join("one"), true);
     // A copy of the state as imported: the same identity
     let copy = dir.path().join("copy");
     fs::create_dir_all(&copy).unwrap();
+    // The open state locks its files, and Windows refuses to read a locked file through another handle
+    drop(one);
     for entry in fs::read_dir(state_dir(&dir.path().join("one"))).unwrap() {
         let file = entry.unwrap().path();
         fs::copy(&file, copy.join(file.file_name().unwrap())).unwrap();
     }
+    let mut one = State::open(state_dir(&dir.path().join("one"))).unwrap();
     let mut other = State::open(&copy).unwrap();
     assert_eq!(one.position().unwrap().id, other.position().unwrap().id);
 
