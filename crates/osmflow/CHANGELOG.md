@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/nyurik/osmflow/compare/osmflow-v0.15.0...osmflow-v0.16.0) - 2026-12-10
+
+### Added
+
+- *(state)* [**breaking**] a local OSM state in files, with osmflow-sync as its PostgreSQL sink ([#82](https://github.com/nyurik/osmflow/pull/82))
+
 ## [0.15.0](https://github.com/nyurik/osmflow/compare/osmflow-v0.14.0...osmflow-v0.15.0) - 2026-11-12
 
 ### Added
