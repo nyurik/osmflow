@@ -1227,6 +1227,40 @@ fn a_sink_that_cannot_tell_is_sent_the_batch_again_after_a_crash() {
 }
 
 #[test]
+fn follow_finishes_a_batch_left_pending_when_the_stream_has_nothing_newer() {
+    let expected_dir = TempDir::new().unwrap();
+    let (expected, expected_ways) = complete(expected_dir.path(), true);
+    // The crash between the commit of the state and that of the node file leaves the state's position at the stream's
+    // last sequence, with the node file behind; with the files reopened, and without
+    for (step, reopen) in [(5, true), (5, false)] {
+        let dir = TempDir::new().unwrap();
+        let (replication, mut log, mut state) = started_until(dir.path(), 102);
+        state.crash_after = Some(step);
+        state
+            .update(&replication, &mut log, &one_by_one(103))
+            .unwrap_err();
+        assert_eq!(log.revisions, [2, 3, 4], "step {step}");
+        if reopen {
+            drop(state);
+            state = State::open(state_dir(dir.path())).unwrap();
+        }
+        assert!(state.pending(), "step {step}");
+        assert_eq!(state.position().unwrap().sequence, 103, "step {step}");
+        let opts = FollowOpts {
+            once: true,
+            ..FollowOpts::default()
+        };
+        let total = state.follow(&replication, &mut log, &opts).unwrap();
+        assert_eq!((total.batches, total.sequence), (0, 103), "step {step}");
+        assert!(!state.pending(), "step {step}");
+        assert_eq!(dump(&state), expected, "step {step}");
+        // The sink had the batch: it is not sent again
+        assert_eq!(log.revisions, [2, 3, 4], "step {step}");
+        assert_eq!(log.ways, expected_ways, "step {step}");
+    }
+}
+
+#[test]
 fn diffs_merged_into_one_batch_equal_an_import() {
     for tags in [true, false] {
         let dir = TempDir::new().unwrap();

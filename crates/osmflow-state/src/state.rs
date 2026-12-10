@@ -214,6 +214,9 @@ impl State {
     /// state is up to date with [`FollowOpts::once`], or a stop is asked for through [`FollowOpts::stop`]. Each batch
     /// is [`update`](Self::update)'s.
     ///
+    /// A batch left half done, as after a crash or a sink's error, is finished first, even when the stream has nothing
+    /// newer, so the state is not [`pending`](Self::pending) when this returns without an error.
+    ///
     /// A stop is looked at before each batch and while waiting, so a batch is always finished before the loop
     /// returns. [`UpdateStats::stopped`] says why a stop ended the loop, except for the time limit passing while the
     /// state is up to date, waiting for a newer diff: that is how a follow with a time limit ends when all went
@@ -227,10 +230,29 @@ impl State {
         sink: &mut S,
         opts: &FollowOpts,
     ) -> Result<UpdateStats, UpdateError<S::Error>> {
-        let sequence = self.position()?.sequence.cast_signed();
-        follow_with(replication, opts, sequence, |update| {
+        let sequence = self.position()?.sequence;
+        let mut total = UpdateStats {
+            sequence: sequence.cast_signed(),
+            ..UpdateStats::default()
+        };
+        if self.pending {
+            // A batch left half done may have nothing newer after it in the stream, so the loop would not update
+            let finished = self.update(
+                replication,
+                sink,
+                &UpdateOpts {
+                    max_diffs: opts.max_diffs,
+                    until: Some(sequence),
+                    stop: opts.stop.clone(),
+                },
+            )?;
+            total.add(&finished);
+        }
+        let followed = follow_with(replication, opts, total.sequence, |update| {
             self.update(replication, sink, update)
-        })
+        })?;
+        total.add(&followed);
+        Ok(total)
     }
 
     /// Checks that the sink is where the state is, and finishes what an update left half done, if it did.
