@@ -3,12 +3,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use std::{fs, mem, thread};
+use std::{fs, io, mem, thread};
 
 use osmflow::Timestamp;
 use osmflow::osc::{
