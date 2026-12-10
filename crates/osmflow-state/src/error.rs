@@ -177,6 +177,15 @@ pub enum StateStoreError {
         /// The revision of the batch a crash left unfinished, if one is.
         journal: Option<u64>,
     },
+    /// Objects were pushed out of ascending ID order, or twice: a block of a table was written twice, so one write
+    /// would have replaced the other. The PBF file must be sorted by type and ID.
+    #[error("{table}: IDs {first} to {last} came twice or out of order; the PBF file must be sorted by type and ID", first = .block * 256, last = .block * 256 + 255)]
+    NotAscending {
+        /// The table's name.
+        table: &'static str,
+        /// The block, of 256 IDs.
+        block: u64,
+    },
     /// An update failed or was cut short in the middle of a batch: the state cannot be read until the next
     /// [`State::update`](crate::State::update) finishes the batch.
     #[error("an update was interrupted; run `update` to finish it before reading the state")]

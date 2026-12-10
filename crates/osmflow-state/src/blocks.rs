@@ -418,7 +418,15 @@ impl<C: Codec> Blocks<C> {
                     table.insert(block, C::encode(&merged).as_slice())?;
                 }
                 _ => {
-                    table.insert(block, bytes.as_slice())?;
+                    let before = table.insert(block, bytes.as_slice())?;
+                    // A block that is not at the edge of its items is whole: another set of items having a
+                    // block of it too means IDs came twice, or out of order
+                    if before.is_some() && items.is_none() {
+                        return Err(StateStoreError::NotAscending {
+                            table: self.name,
+                            block: *block,
+                        });
+                    }
                 }
             }
         }

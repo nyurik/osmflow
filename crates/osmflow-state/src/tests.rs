@@ -10,7 +10,7 @@ use MemberType::{Node, Relation, Way};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
-use osmflow::{Location, MemberType};
+use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
 use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
@@ -1076,4 +1076,71 @@ fn a_time_limit_that_passes_during_the_last_batch_ends_the_follow_up_to_date() {
     });
     let (total, ..) = follow_in(dir.path(), &opts, Some(wait));
     assert_eq!(ended(&total), (1, 103, None));
+}
+
+/// A builder for a state in `dir/state`, as at sequence 100, with nodes 1 and 2 loaded from a file of its own.
+fn builder_with_nodes(dir: &Path) -> StateBuilder {
+    fs::create_dir_all(dir).unwrap();
+    let nodes = dir.join("nodes.osm.pbf");
+    fs::write(&nodes, pbf(&[node(1, 10, 10), node(2, 20, 20)], None)).unwrap();
+    let start = ReplicationStart {
+        url: None,
+        sequence: 100,
+        timestamp: None,
+    };
+    let mut builder = StateBuilder::create(state_dir(dir), false, start).unwrap();
+    builder
+        .load_nodes(&PbfReader::open(&nodes).unwrap())
+        .unwrap();
+    builder
+}
+
+/// Pushes every block of a PBF file with the ways `ids`, each through nodes 1 and 2.
+fn push_ways(
+    builder: &StateBuilder,
+    dir: &Path,
+    name: &str,
+    ids: impl Iterator<Item = i64>,
+) -> Result<(), PbfError> {
+    let ways: Vec<Obj> = ids.map(|id| way(id, &[1, 2])).collect();
+    let file = dir.join(name);
+    fs::write(&file, pbf(&ways, None)).unwrap();
+    PbfReader::open(&file)?.par_unordered(Select::all(), |block| Ok(builder.push(&block)?))
+}
+
+#[test]
+fn an_import_that_commits_in_the_middle_goes_on_with_blocks_in_any_order() {
+    let dir = TempDir::new().unwrap();
+    let mut builder = builder_with_nodes(dir.path());
+    // Every push commits, as an import does after a large part of a planet
+    builder.commit_bytes = 1;
+    for part in [3, 1, 2, 5, 4, 0] {
+        let ids = 1000 + part * 100..1000 + (part + 1) * 100;
+        push_ways(&builder, dir.path(), "ways.osm.pbf", ids).unwrap();
+    }
+    builder.finish().unwrap();
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let ways: Vec<i64> = state
+        .reader()
+        .unwrap()
+        .ways_in(..)
+        .map(|w| w.unwrap().id)
+        .collect();
+    assert_eq!(ways, (1000..1600).collect::<Vec<_>>());
+}
+
+#[test]
+fn ways_that_come_twice_or_out_of_order_are_an_error_not_lost() {
+    let dir = TempDir::new().unwrap();
+    let builder = builder_with_nodes(dir.path());
+    push_ways(
+        &builder,
+        dir.path(),
+        "even.osm.pbf",
+        (1000..1600).step_by(2),
+    )
+    .unwrap();
+    let odd = push_ways(&builder, dir.path(), "odd.osm.pbf", (1001..1600).step_by(2));
+    let error = odd.unwrap_err().to_string();
+    assert!(error.contains("came twice or out of order"), "{error}");
 }

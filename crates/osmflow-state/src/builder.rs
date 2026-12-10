@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
-use std::{fs, io, mem};
+use std::{fs, io};
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
@@ -67,18 +67,35 @@ pub struct ImportStats {
     pub relations: u64,
 }
 
-/// The write transaction of the records, and the bytes written in it.
+/// The write transaction of the records, if one is open, and the bytes written in it.
 struct Writer {
-    txn: WriteTransaction,
+    txn: Option<WriteTransaction>,
     bytes: usize,
 }
 
 impl Writer {
-    /// A transaction that is committed without waiting for the disk: the import's last commit is the durable one.
-    fn begin(db: &Database) -> Result<Self, redb::Error> {
-        let mut txn = db.begin_write()?;
-        txn.set_durability(Durability::None)?;
-        Ok(Self { txn, bytes: 0 })
+    /// The open transaction, begun if there is none: `redb` lets only one transaction write at a time, so the one
+    /// before is committed first. It is committed without waiting for the disk: the import's last commit is the
+    /// durable one.
+    fn txn(&mut self, db: &Database) -> Result<&WriteTransaction, redb::Error> {
+        let txn = match self.txn.take() {
+            Some(txn) => txn,
+            None => {
+                let mut txn = db.begin_write()?;
+                txn.set_durability(Durability::None)?;
+                txn
+            }
+        };
+        Ok(self.txn.insert(txn))
+    }
+
+    /// Commits the open transaction, if there is one.
+    fn commit(&mut self) -> Result<(), redb::Error> {
+        self.bytes = 0;
+        if let Some(txn) = self.txn.take() {
+            txn.commit()?;
+        }
+        Ok(())
     }
 }
 
@@ -97,6 +114,8 @@ pub struct StateBuilder {
     db: Database,
     store: PagedStore,
     writer: Mutex<Writer>,
+    /// The bytes of records after which a commit is made.
+    pub(crate) commit_bytes: usize,
     node_ways: Sorter,
     member_relations: Sorter,
     nodes: u64,
@@ -125,7 +144,11 @@ impl StateBuilder {
             rules: AreaRules::default(),
             start,
             id: random_id(),
-            writer: Mutex::new(Writer::begin(&db)?),
+            writer: Mutex::new(Writer {
+                txn: None,
+                bytes: 0,
+            }),
+            commit_bytes: COMMIT_BYTES,
             db,
             store: PagedStore::open(dir.join(NODES_FILE))?,
             node_ways: Sorter::new(dir)?,
@@ -210,11 +233,10 @@ impl StateBuilder {
         let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         for (table, staged) in &staged {
             w.bytes += staged.len();
-            table.insert(&w.txn, staged)?;
+            table.insert(w.txn(&self.db)?, staged)?;
         }
-        if w.bytes >= COMMIT_BYTES {
-            let full = mem::replace(&mut *w, Writer::begin(&self.db)?);
-            full.txn.commit()?;
+        if w.bytes >= self.commit_bytes {
+            w.commit()?;
         }
         Ok(())
     }
@@ -226,11 +248,11 @@ impl StateBuilder {
     /// If the sort or a file fails.
     pub fn finish(mut self) -> Result<ImportStats, StateStoreError> {
         let t = Instant::now();
-        let writer = self
+        let mut writer = self
             .writer
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        writer.txn.commit()?;
+        writer.commit()?;
         NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
         self.store.set_metadata(ID_KEY, &self.id.to_le_bytes())?;
         self.store.commit(IMPORT_REVISION)?;
