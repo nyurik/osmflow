@@ -1577,7 +1577,9 @@ mod tests {
         let file = TestFile::new("paged-damaged-number");
         let mut store = open(&file.0, 0.9);
         for id in 0..64 {
-            store.set(id, Location::new(1000 * id as i32, 7)).unwrap();
+            store
+                .set(id, Location::new(1000 * i32::try_from(id).unwrap(), 7))
+                .unwrap();
         }
         store.commit(1).unwrap();
         drop(store);
@@ -1591,7 +1593,10 @@ mod tests {
         store.check().unwrap();
         assert_eq!(store.get(5), None);
         let error = store.check().unwrap_err().to_string();
-        assert!(error.contains("page 1") && error.contains("damaged"), "{error}");
+        assert!(
+            error.contains("page 1") && error.contains("damaged"),
+            "{error}"
+        );
     }
 
     #[test]

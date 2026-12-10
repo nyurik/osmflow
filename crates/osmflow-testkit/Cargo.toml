@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 # Only `osmflow::varint`: a dependency of osmflow's own dev-dependencies is a cycle Cargo allows
-osmflow = { workspace = true }
+osmflow = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

@@ -78,13 +78,12 @@ impl Writer {
     /// before is committed first. It is committed without waiting for the disk: the import's last commit is the
     /// durable one.
     fn txn(&mut self, db: &Database) -> Result<&WriteTransaction, redb::Error> {
-        let txn = match self.txn.take() {
-            Some(txn) => txn,
-            None => {
-                let mut txn = db.begin_write()?;
-                txn.set_durability(Durability::None)?;
-                txn
-            }
+        let txn = if let Some(txn) = self.txn.take() {
+            txn
+        } else {
+            let mut txn = db.begin_write()?;
+            txn.set_durability(Durability::None)?;
+            txn
         };
         Ok(self.txn.insert(txn))
     }

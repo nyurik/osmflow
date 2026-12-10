@@ -148,6 +148,12 @@ The replication position of an import, from the file's header or found from its 
 the revision. A lost, damaged or mismatched state is not rebuilt from anything: it is imported again, and so is a sink
 that followed it.
 
+## Features
+
+* `signals`: `Stop::on_signals`, which asks an update to stop on Ctrl+C, SIGTERM and SIGHUP.
+* `http`: turns on osmflow's `http` feature, so `osmflow_state::osmflow::osc::Replication::http` reads replication
+  streams from servers without a dependency on `osmflow` of your own.
+
 ## Updating in a loop
 
 `State::follow` applies the diffs one batch at a time and keeps doing it as the stream grows, until the state is up to

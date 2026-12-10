@@ -411,22 +411,19 @@ impl<C: Codec> Blocks<C> {
                     .transpose()?,
                 None => None,
             };
-            match (stored, items) {
-                (Some(mut merged), Some(items)) => {
-                    merged.extend_from_slice(items);
-                    merged.sort_unstable();
-                    table.insert(block, C::encode(&merged).as_slice())?;
-                }
-                _ => {
-                    let before = table.insert(block, bytes.as_slice())?;
-                    // A block that is not at the edge of its items is whole: another set of items having a
-                    // block of it too means IDs came twice, or out of order
-                    if before.is_some() && items.is_none() {
-                        return Err(StateStoreError::NotAscending {
-                            table: self.name,
-                            block: *block,
-                        });
-                    }
+            if let (Some(mut merged), Some(items)) = (stored, items) {
+                merged.extend_from_slice(items);
+                merged.sort_unstable();
+                table.insert(block, C::encode(&merged).as_slice())?;
+            } else {
+                let before = table.insert(block, bytes.as_slice())?;
+                // A block that is not at the edge of its items is whole: another set of items having a block of
+                // it too means IDs came twice, or out of order
+                if before.is_some() && items.is_none() {
+                    return Err(StateStoreError::NotAscending {
+                        table: self.name,
+                        block: *block,
+                    });
                 }
             }
         }
