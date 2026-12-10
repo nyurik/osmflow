@@ -89,10 +89,7 @@ pub fn run(args: &Args) -> Result<()> {
             let stream = start.stream(pbf, dir)?;
             let s = StateBuilder::import(dir, pbf, stream.as_ref(), &opts)
                 .with_context(|| format!("importing {}", pbf.display()))?;
-            out(format_args!(
-                "imported {} nodes: {} tagged, {} ways, {} relations",
-                s.nodes, s.tagged_nodes, s.ways, s.relations
-            ))?;
+            imported([s.nodes, s.tagged_nodes, s.ways, s.relations])?;
         }
         Command::Status { dir } => {
             let state = State::open(dir).with_context(|| format!("opening {}", dir.display()))?;
@@ -110,6 +107,13 @@ pub fn run(args: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Says what an import brought in: its nodes, tagged nodes, ways and relations.
+pub fn imported([nodes, tagged, ways, relations]: [u64; 4]) -> Result<()> {
+    out(format_args!(
+        "imported {nodes} nodes: {tagged} tagged, {ways} ways, {relations} relations"
+    ))
 }
 
 /// Whether the state has a batch left half done, as a line of the status.

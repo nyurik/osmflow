@@ -7,6 +7,7 @@ use std::path::Path;
 use osmflow::varint;
 
 mod fixtures;
+pub mod scenario;
 pub use fixtures::*;
 
 /// A protobuf message being written.

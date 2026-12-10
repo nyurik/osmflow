@@ -614,7 +614,7 @@ fn check_state(mirror: &Mirror, dir: &Path, rev: u64) {
     let reader = state.reader().unwrap();
     for (id, lat, lon) in [(NODE, 10.33, -109.23), (13_000_000_000, 10.4, -109.3)] {
         assert_eq!(
-            reader.location(id),
+            reader.location(id).unwrap(),
             Some(Location::from_degrees(lat, lon)),
             "{id}"
         );

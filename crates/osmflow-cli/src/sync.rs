@@ -14,7 +14,7 @@ use osmflow_sync::{
 
 use crate::output::out;
 use crate::select::names;
-use crate::state::{Start, position, stream};
+use crate::state::{Start, imported, position, stream};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -137,11 +137,7 @@ pub fn run(args: &Args) -> Result<ExitCode> {
             let s = mirror(place)
                 .import(pbf, stream.as_ref(), &opts)
                 .with_context(|| format!("importing {}", pbf.display()))?;
-            out(format_args!(
-                "imported {} nodes: {} tagged, {} ways, {} relations",
-                s.nodes, s.tagged_nodes, s.ways, s.relations
-            ))
-            .map(|()| ExitCode::SUCCESS)
+            imported([s.nodes, s.tagged_nodes, s.ways, s.relations]).map(|()| ExitCode::SUCCESS)
         }
         Command::Update {
             place,

@@ -12,6 +12,7 @@ use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::{Fetch, Replication};
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
+use osmflow_testkit::scenario::{damage_nodes, diffs, new, old, short_way};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
 use redb::{Database, TableDefinition};
 use tempfile::TempDir;
@@ -22,85 +23,6 @@ use crate::{
     Reader, ReplicationStart, Sink, SinkCheckError, State, StateBuilder, StateStoreError, Stop,
     StopReason, UpdateError, UpdateOpts, UpdateStats, WayRecord,
 };
-
-fn old() -> Vec<Obj> {
-    vec![
-        node(1, 10, 10),
-        node(2, 20, 20).tag("amenity", "cafe"),
-        node(3, 30, 30),
-        node(4, 40, 40),
-        node(5, 50, 50),
-        node(6, 60, 60),
-        way(10, &[1, 2, 3]).tag("highway", "residential"),
-        way(11, &[3, 4, 5, 3]).tag("building", "yes"),
-        way(12, &[5, 6]).tag("highway", "path"),
-        rel(20, &[(Way, 10, "outer"), (Node, 6, "")]).tag("type", "multipolygon"),
-        rel(21, &[(Way, 11, ""), (Node, 2, "stop")]).tag("type", "route"),
-        rel(22, &[(Relation, 20, "")]).tag("type", "boundary"),
-    ]
-}
-
-/// Three diffs, 101 to 103, that change `old()` into `new()`.
-fn diffs() -> [Vec<(Do, Obj)>; 3] {
-    [
-        vec![
-            (
-                Do::Modify,
-                node(2, 21, 21)
-                    .tag("amenity", "cafe")
-                    .tag("name", "X")
-                    .ver(2),
-            ),
-            (Do::Create, node(7, 70, 70)),
-            (Do::Create, way(13, &[6, 7]).tag("highway", "service")),
-            (
-                Do::Modify,
-                way(12, &[5, 6, 7]).tag("highway", "path").ver(2),
-            ),
-        ],
-        vec![
-            (Do::Delete, node(6, 60, 60).ver(2)),
-            (Do::Delete, way(13, &[]).ver(2)),
-            (
-                Do::Modify,
-                rel(21, &[(Way, 11, ""), (Way, 12, "x")])
-                    .tag("type", "route")
-                    .tag("name", "r")
-                    .ver(2),
-            ),
-        ],
-        vec![
-            (
-                Do::Modify,
-                way(10, &[1, 3]).tag("highway", "residential").ver(2),
-            ),
-            (Do::Modify, node(7, 71, 71).ver(2)),
-        ],
-    ]
-}
-
-fn new() -> Vec<Obj> {
-    vec![
-        node(1, 10, 10),
-        node(2, 21, 21)
-            .tag("amenity", "cafe")
-            .tag("name", "X")
-            .ver(2),
-        node(3, 30, 30),
-        node(4, 40, 40),
-        node(5, 50, 50),
-        node(7, 71, 71).ver(2),
-        way(10, &[1, 3]).tag("highway", "residential").ver(2),
-        way(11, &[3, 4, 5, 3]).tag("building", "yes"),
-        way(12, &[5, 6, 7]).tag("highway", "path").ver(2),
-        rel(20, &[(Way, 10, "outer"), (Node, 6, "")]).tag("type", "multipolygon"),
-        rel(21, &[(Way, 11, ""), (Way, 12, "x")])
-            .tag("type", "route")
-            .tag("name", "r")
-            .ver(2),
-        rel(22, &[(Relation, 20, "")]).tag("type", "boundary"),
-    ]
-}
 
 /// Imports `objects` into `dir`, as at replication sequence 100.
 fn import(dir: &Path, objects: &[Obj], tags: bool) {
@@ -581,16 +503,22 @@ fn cached(cache: &Path) -> Vec<String> {
     files
 }
 
-#[test]
-fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
-    let dir = TempDir::new().unwrap();
-    let (local, mut log, mut state) = started(dir.path(), true);
+/// As [`started`], and the same stream read through a server's cache in `dir/cache`.
+fn started_remote(dir: &Path) -> (Replication, Serve, Log, State) {
+    let (local, log, state) = started(dir, true);
     let server = Serve {
         dir: local.dir().to_owned(),
         requests: Arc::default(),
     };
+    let remote = Replication::remote(BASE, dir.join("cache"), server.clone());
+    (remote, server, log, state)
+}
+
+#[test]
+fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
+    let dir = TempDir::new().unwrap();
+    let (replication, server, mut log, mut state) = started_remote(dir.path());
     let cache = dir.path().join("cache");
-    let replication = Replication::remote(BASE, &cache, server.clone());
     let files = |sequences: &[u64]| -> Vec<String> {
         let mut files: Vec<_> = sequences
             .iter()
@@ -646,12 +574,7 @@ fn a_remote_streams_cache_is_pruned_to_the_last_diff_of_each_batch() {
         .unwrap();
     assert_eq!(cached(local.dir()), before);
     let dir = TempDir::new().unwrap();
-    let (local, mut log, mut state) = started(dir.path(), true);
-    let server = Serve {
-        dir: local.dir().to_owned(),
-        requests: Arc::default(),
-    };
-    let replication = Replication::remote(BASE, dir.path().join("cache"), server);
+    let (replication, _, mut log, mut state) = started_remote(dir.path());
     state
         .update(&replication, &mut log, &UpdateOpts::default())
         .unwrap();
@@ -1005,25 +928,10 @@ impl Sink for Reading {
 #[test]
 fn a_batch_that_read_a_damaged_page_is_committed_by_neither_side() {
     let dir = TempDir::new().unwrap();
-    let objects = [
-        node(1, 10, 10),
-        node(2, 20, 20),
-        node(3, 30, 30),
-        way(10, &[1, 2]).tag("highway", "path"),
-    ];
+    let (objects, diff) = short_way();
     import(dir.path(), &objects, true);
-    // The diff moves no node, so the state itself reads none: only the sink meets the damage
-    let diff = [(
-        Do::Modify,
-        way(10, &[1, 2, 3]).tag("highway", "path").ver(2),
-    )];
     let replication = stream(&dir.path().join("diffs"), 101, &[&diff]);
-    // Past the page's header and block table: the block's mask and numbers become overlong
-    let cache = state_dir(dir.path()).join("nodes.cache");
-    let mut bytes = fs::read(&cache).unwrap();
-    let at = 4096 + 24 + 6 + 3;
-    bytes[at..at + 22].fill(0xff);
-    fs::write(&cache, bytes).unwrap();
+    damage_nodes(&state_dir(dir.path()).join("nodes.cache"));
 
     let mut sink = Reading::default();
     for attempt in 0..3 {

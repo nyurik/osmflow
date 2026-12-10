@@ -9,6 +9,7 @@
 #![allow(
     missing_docs,
     clippy::must_use_candidate,
+    clippy::missing_panics_doc,
     clippy::return_self_not_must_use,
     reason = "fixtures that tests build from by name: a node, a way, a relation"
 )]
@@ -307,7 +308,7 @@ pub fn stream(dir: &Path, first: u64, diffs: &[Diff<'_>]) -> Replication {
 }
 
 /// `data` as a gzip file, as a server serves the diffs of a stream.
-fn gzip(data: &[u8]) -> Vec<u8> {
+pub fn gzip(data: &[u8]) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(data).unwrap();
     encoder.finish().unwrap()

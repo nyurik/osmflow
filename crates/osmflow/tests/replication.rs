@@ -3,21 +3,19 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, mem, thread};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use osmflow::Timestamp;
 use osmflow::osc::{
     Diff, Fetch, Located, Object, OscError, PARALLEL, Replication, ServerStates, State, StateError,
     StateSource as _, locate, path_sequence, sequence_path,
 };
-use osmflow_testkit::{state_text, write_files};
+use osmflow_testkit::{gzip, state_text, write_files};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -167,12 +165,6 @@ fn diff_xml(sequence: u64, nodes: u64) -> String {
         writeln!(xml, r#"<node id="{id}" version="2" lat="1.5" lon="-2.5"><tag k="seq" v="{sequence}"/></node>"#).unwrap();
     }
     xml + "</modify></osmChange>\n"
-}
-
-fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
 }
 
 fn state(sequence: u64) -> State {
