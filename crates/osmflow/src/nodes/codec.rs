@@ -153,11 +153,17 @@ pub(crate) fn bit_width(v: u64) -> u32 {
     64 - v.leading_zeros()
 }
 
-/// The number at `b[*pos..]`. Pages are CRC-checked before they are decoded, so a number cannot be cut off or too
-/// long; the 0 for one that is would only be reached by a bug, and the page would then fail its checks.
+/// A page whose bytes cannot be decoded: a number in it is cut off or too long. Only [`PagedStore::open_and_fix`]
+/// checks a page's CRC, so a store opened as it is can meet one, as after a disk error.
+///
+/// [`PagedStore::open_and_fix`]: super::PagedStore
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Damaged;
+
+/// The number at `b[*pos..]`.
 #[inline]
-pub(crate) fn read_varint(b: &[u8], pos: &mut usize) -> u64 {
-    varint::read(b, pos).unwrap_or_default()
+pub(crate) fn read_varint(b: &[u8], pos: &mut usize) -> Result<u64, Damaged> {
+    varint::read(b, pos).ok_or(Damaged)
 }
 
 /// Reads `width` bits (at most 57) starting at bit `bit` of `b`.
@@ -343,21 +349,24 @@ pub(crate) struct Head {
 
 /// The header of block `num`, if `page` has it
 #[inline]
-pub(crate) fn find_in_page(page: &[u8], num: u64) -> Option<Head> {
+pub(crate) fn find_in_page(page: &[u8], num: u64) -> Result<Option<Head>, Damaged> {
     let h = page_header(page);
-    let rel = u32::try_from(num.checked_sub(h.first_block)?).ok()?;
+    let Some(rel) = num
+        .checked_sub(h.first_block)
+        .and_then(|r| u32::try_from(r).ok())
+    else {
+        return Ok(None);
+    };
     let table = page[PAGE_HEADER..PAGE_HEADER + ENTRY * h.n_blocks]
         .as_chunks::<ENTRY>()
         .0;
-    let i = table
-        .binary_search_by_key(&rel, |e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]))
-        .ok()?;
-    Some(read_block(page, &h, i))
+    let found = table.binary_search_by_key(&rel, |e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
+    found.ok().map(|i| read_block(page, &h, i)).transpose()
 }
 
 /// The header of block `i` of a page
 #[inline]
-pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Head {
+pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Result<Head, Damaged> {
     let pos = if i == 0 {
         PAGE_HEADER + ENTRY * h.n_blocks
     } else {
@@ -370,16 +379,16 @@ pub(crate) fn read_block(page: &[u8], h: &PageHeader, i: usize) -> Head {
         _ => (u64_at(page, pos + 1), 8),
     };
     let mut pos = pos + 1 + mask_len;
-    let dlat = read_varint(page, &mut pos);
-    let dlon = read_varint(page, &mut pos);
-    Head {
+    let dlat = read_varint(page, &mut pos)?;
+    let dlon = read_varint(page, &mut pos)?;
+    Ok(Head {
         num: h.first_block + u64::from(entry(page, i).0),
         mask,
         mask_kind: kind & 3,
         codec: kind >> 2,
         first: apply(h.base, (dlat, dlon)),
         steps: pos,
-    }
+    })
 }
 
 impl Head {
@@ -390,25 +399,34 @@ impl Head {
 
     /// The location of the block's `rank`-th present node.
     #[inline]
-    pub(crate) fn location(&self, page: &[u8], rank: usize) -> Location {
+    pub(crate) fn location(&self, page: &[u8], rank: usize) -> Result<Location, Damaged> {
         if self.codec == CODEC_RAW && rank > 0 {
-            return raw_location(&page[self.steps..], rank);
+            return Ok(raw_location(&page[self.steps..], rank));
         }
         let mut out = self.first;
-        self.decode(page, rank + 1, |_, loc| out = loc);
-        out
+        self.decode(page, rank + 1, |_, loc| out = loc)?;
+        Ok(out)
     }
 
     /// Decodes the locations of the block's present nodes into the start of `locs`.
     #[inline]
-    pub(crate) fn decode_into(&self, page: &[u8], locs: &mut [Location; BLOCK_LEN]) {
+    pub(crate) fn decode_into(
+        &self,
+        page: &[u8],
+        locs: &mut [Location; BLOCK_LEN],
+    ) -> Result<(), Damaged> {
         locs[0] = self.first;
-        self.decode(page, self.len(), |r, loc| locs[r] = loc);
+        self.decode(page, self.len(), |r, loc| locs[r] = loc)
     }
 
     /// Calls `f` with the rank and location of each present node from rank 1 to below `end`.
     #[inline]
-    pub(crate) fn decode(&self, page: &[u8], end: usize, mut f: impl FnMut(usize, Location)) {
+    pub(crate) fn decode(
+        &self,
+        page: &[u8],
+        end: usize,
+        mut f: impl FnMut(usize, Location),
+    ) -> Result<(), Damaged> {
         let p = &page[self.steps..];
         let mut loc = self.first;
         match self.codec {
@@ -416,8 +434,8 @@ impl Head {
             CODEC_VARINT => {
                 let mut pos = 0;
                 for r in 1..end {
-                    let dlat = read_varint(p, &mut pos);
-                    loc = apply(loc, (dlat, read_varint(p, &mut pos)));
+                    let dlat = read_varint(p, &mut pos)?;
+                    loc = apply(loc, (dlat, read_varint(p, &mut pos)?));
                     f(r, loc);
                 }
             }
@@ -433,6 +451,7 @@ impl Head {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -442,21 +461,21 @@ pub(crate) fn raw_location(steps: &[u8], rank: usize) -> Location {
     Location::new(i32_at(steps, 8 * rank - 8), i32_at(steps, 8 * rank - 4))
 }
 
-pub(crate) fn decode_page(page: &[u8]) -> (u64, Vec<Block>) {
+pub(crate) fn decode_page(page: &[u8]) -> Result<(u64, Vec<Block>), Damaged> {
     let h = page_header(page);
     let blocks = (0..h.n_blocks)
         .map(|i| {
-            let head = read_block(page, &h, i);
+            let head = read_block(page, &h, i)?;
             let mut locs = [Location::default(); BLOCK_LEN];
-            head.decode_into(page, &mut locs);
-            Block {
+            head.decode_into(page, &mut locs)?;
+            Ok(Block {
                 num: head.num,
                 mask: head.mask,
                 locs: locs[..head.len()].to_vec(),
-            }
+            })
         })
-        .collect();
-    (h.first_block, blocks)
+        .collect::<Result<_, Damaged>>()?;
+    Ok((h.first_block, blocks))
 }
 
 /// Encodes a page; its blocks must be within `u32::MAX` of `first_block`, as node IDs up to

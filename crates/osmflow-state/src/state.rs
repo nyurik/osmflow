@@ -333,6 +333,8 @@ impl State {
             })
             .map_err(UpdateError::Sink)?;
         }
+        // A damaged node file reads as missing nodes, which would not fail the batch otherwise
+        self.store.check().map_err(StateStoreError::from)?;
         self.crash_point(4)?;
         txn.commit().map_err(StateStoreError::from)?;
         self.crash_point(5)?;
