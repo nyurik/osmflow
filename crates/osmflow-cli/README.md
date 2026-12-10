@@ -213,55 +213,81 @@ The changes after it are in diffs 4955 to 4966 (12 diffs). Read them with --seq 
   gives them as `read_from` and `diffs`.
 - **A time before the stream's oldest diff**, or a file whose diff the server no longer keeps, is an error.
 
+## `osmflow state`
+
+Keeps a complete current copy of OpenStreetMap's topology in a directory of local files, with the
+[`osmflow-state`](https://github.com/nyurik/osmflow/tree/main/crates/osmflow-state) crate: every node's location, the
+nodes of ways, the members of relations, and which ways and relations have which; optionally their tags. It is what
+`osmflow sync` keeps a database current from, and what a program that makes something else from OpenStreetMap's
+changes starts from.
+
+```sh
+osmflow state import dc.osm.pbf --dir dc-state                    # the extract, its replication stream from its header
+osmflow state import planet.osm.pbf --dir planet-state --no-tags \
+    --replication https://planet.openstreetmap.org/replication/minute
+osmflow state status --dir dc-state
+```
+
+```text
+position  revision 1, sequence 4966 at 2026-11-08T21:21:00Z of https://download.geofabrik.de/north-america/us/district-of-columbia-updates
+identity  4611686018427387904
+tags      on
+batch     none pending
+```
+
+- **`import`** makes the state in `--dir`, replacing the one that is there. The PBF file must be sorted by type and ID,
+  as published files are. A Geofabrik extract's header names its stream and sequence; for a planet file give
+  `--replication`, and the sequence is found from the file's timestamp, as for `sync import`; `--sequence` and
+  `--cache` are as there. `--no-tags` keeps no tags or metadata, which makes the state smaller and faster.
+- **`status`** shows the state's place in its stream, its identity and revision, whether it keeps tags, and whether a
+  batch was left half done, which the next update finishes.
+
+A state is imported again when it is lost or damaged: nothing makes it from anything else.
+
 ## `osmflow sync`
 
 Keeps OpenStreetMap data in PostgreSQL with PostGIS, with the
 [`osmflow-sync`](https://github.com/nyurik/osmflow/tree/main/crates/osmflow-sync) crate: it imports a PBF file into the
-database's `osm` schema, applies the replication diffs after it, and makes the two files kept beside the database
-again when they are lost. Every command takes the database as `--db` or `DATABASE_URL`, and the directory of the
-files as `--dir` or `OSMFLOW_SYNC_DIR`. Connections use TLS as the database's `sslmode` asks, as with libpq: `prefer`
+database's `osm` schema and a state, and applies the replication diffs after it to both. Every command takes the
+database as `--db` or `DATABASE_URL`, and the state's directory as `--dir` or `OSMFLOW_SYNC_DIR`. Connections use TLS as the database's `sslmode` asks, as with libpq: `prefer`
 by default, which encrypts when the server can, `require`, which always does, or `verify-full`, which also checks the
 server's certificate against the authorities in `sslrootcert`, as in
 `postgresql://user@host/osm?sslmode=verify-full&sslrootcert=db-ca.pem`; the
 [crate's docs](https://github.com/nyurik/osmflow/tree/main/crates/osmflow-sync#connections) list every mode.
 
 ```sh
-export DATABASE_URL=postgresql://postgres@localhost/osm OSMFLOW_SYNC_DIR=dc-files
+export DATABASE_URL=postgresql://postgres@localhost/osm OSMFLOW_SYNC_DIR=dc-state
 osmflow sync import dc.osm.pbf                  # the extract, its replication stream from its header
 osmflow sync update                             # every diff after it, up to the stream's latest
 osmflow sync update --until 4960 --max-diffs 1  # up to diff 4960, one diff per transaction
 osmflow sync update --follow --max-runtime 20m  # then wait for newer diffs, for at most 20 minutes
-osmflow sync status                             # where the database and its files are
-osmflow sync rebuild                            # the files again, from the database
-osmflow sync rebuild --pbf dc-new.osm.pbf       # the node file from a new download and the diffs after it
+osmflow sync status                             # where the database and the state are
 osmflow sync import planet.osm.pbf --replication https://planet.openstreetmap.org/replication/minute
 ```
 
 ```text
-database      revision 13, sequence 4966 at 2026-11-08T21:21:00Z of https://download.geofabrik.de/north-america/us/district-of-columbia-updates
-node file     revision 13, up to date
-reverse index revision 13, up to date
+database  revision 13, sequence 4966 at 2026-11-08T21:21:00Z of https://download.geofabrik.de/north-america/us/district-of-columbia-updates
+state     revision 13, sequence 4966 at 2026-11-08T21:21:00Z of https://download.geofabrik.de/north-america/us/district-of-columbia-updates, up to date
 ```
 
-- **`import`** creates the `osm` schema, and fails if there is one; `--replace` drops it first. A Geofabrik extract's
+- **`import`** creates the `osm` schema and the state in `--dir` in one pass over the file, and fails if there is a
+  schema; `--replace` drops it first. A Geofabrik extract's
   header names its stream and sequence. A planet file has neither: give the stream, and the import finds the sequence
   from the file's timestamp, as `osmflow seq` does, from 6 minutes before it. A `--sequence` given is checked against
   the header's, or that: a later one, which would skip changes, is an error, and an earlier one a warning.
   `--connections` sets how many database connections copy the rows at once: half the cores, up to 8, by default.
 - **`update`** checks that the stream is the database's, downloads the diffs into `--cache`, `<dir>/replication` by
-  default, where a diff is never downloaded again, and applies up to `--max-diffs` of them (60 by default) per transaction. A stream given as a directory is read
-  where it is. If a crash left the files behind the database, it brings them up to it first. With `--follow` it then
+  default, where a diff is never downloaded again, and applies up to `--max-diffs` of them (60 by default) per transaction, deleting the cached diffs of earlier
+  sequences after each. A stream given as a directory is read where it is, and never deleted from. If a crash left a
+  batch half done, it finishes it first. With `--follow` it then
   waits (`--wait`, `60s` by default) for newer diffs and applies them, until stopped. `--max-runtime` (`90s`,
   `20m`, `2h` or `1h30m`) and the first Ctrl+C, SIGTERM or SIGHUP stop it before the next batch, after finishing the
-  one in progress; a second Ctrl+C stops it at once, and the next update repairs what it left half done. The exit
+  one in progress; a second Ctrl+C stops it at once, and the next update does that batch again. The exit
   code is 0 when the database is up to date at the end, 3 when `--max-runtime` stopped the update first, and 130 when
   a signal did, so a systemd service that runs it needs `SuccessExitStatus=130` for `systemctl stop` to succeed.
-- **`rebuild`** only reads the database. Without `--pbf`, the node locations come from the database's way geometries
-  and tagged nodes, which have every node a way uses, but not an untagged node in no way (2 of District of
-  Columbia's 1.96 million), which matters only if a later edit adds it to a way; with it, from the PBF file and the
-  diffs after it, which have every node.
-- **`status`** shows the database's revision and sequence, and each file's revision: up to date, behind (the next
-  update catches it up), ahead or of another database (`rebuild` makes it again).
+- **`status`** shows the database's revision and sequence, and the state's, and whether the state is the database's.
+  A state directory that is lost or damaged, or a state and a database that are not each other's, are imported
+  again: nothing is rebuilt from anything else.
 
 ## Logging
 

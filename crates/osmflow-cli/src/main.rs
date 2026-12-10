@@ -13,6 +13,8 @@ mod logging;
 mod output;
 mod select;
 mod seq;
+#[cfg(feature = "state")]
+mod state;
 mod stats;
 #[cfg(feature = "sync")]
 mod sync;
@@ -53,10 +55,16 @@ enum Command {
     /// Reads state files only: the latest, and a few more for a time. Prints the last state at or before the time, or
     /// where the file is up to, and where `--since` of `dump` and `stats` starts from it.
     Seq(seq::Args),
+    /// Keeps a complete current copy of OpenStreetMap's topology in a directory of local files.
+    ///
+    /// Imports a PBF file into the state: every node's location, the nodes of ways and the members of relations, and
+    /// which ways and relations have which. `osmflow sync` keeps a database current from it.
+    #[cfg(feature = "state")]
+    State(state::Args),
     /// Keeps OpenStreetMap data in PostgreSQL, current from replication.
     ///
-    /// Imports a PBF file into the database's osm schema, applies the replication diffs after it, and rebuilds the
-    /// node file and reverse index kept beside the database if they are lost.
+    /// Imports a PBF file into the database's osm schema and the state directory beside it, and applies the
+    /// replication diffs after it to both. A lost or mismatched state directory, or database, is imported again.
     #[cfg(feature = "sync")]
     Sync(sync::Args),
 }
@@ -69,6 +77,8 @@ fn main() -> ExitCode {
         Command::Dump(args) => dump::run(&args).map(|()| ExitCode::SUCCESS),
         Command::Stats(args) => stats::run(&args).map(|()| ExitCode::SUCCESS),
         Command::Seq(args) => seq::run(&args).map(|()| ExitCode::SUCCESS),
+        #[cfg(feature = "state")]
+        Command::State(args) => state::run(&args).map(|()| ExitCode::SUCCESS),
         #[cfg(feature = "sync")]
         Command::Sync(args) => sync::run(&args),
     };

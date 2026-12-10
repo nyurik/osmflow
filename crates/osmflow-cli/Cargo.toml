@@ -25,14 +25,17 @@ doc = false
 default = ["http", "sync"]
 # Reading replication streams from servers; without it, an http:// or https:// input is an error
 http = ["osmflow/http"]
-# `osmflow sync`: OpenStreetMap data in PostgreSQL
-sync = ["dep:osmflow-sync", "osmflow-sync/signals"]
+# `osmflow state`: a complete current copy of OpenStreetMap's topology in local files
+state = ["dep:osmflow-state"]
+# `osmflow sync`: OpenStreetMap data in PostgreSQL, which follows such a state
+sync = ["dep:osmflow-sync", "osmflow-sync/signals", "state"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 geo-types.workspace = true
 osmflow = { workspace = true, features = ["geometry", "osc"] }
+osmflow-state = { workspace = true, optional = true }
 osmflow-sync = { workspace = true, optional = true }
 serde_json.workspace = true
 strum.workspace = true
