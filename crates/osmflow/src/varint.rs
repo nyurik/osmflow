@@ -3,6 +3,7 @@
 //! small steps in either direction are short.
 
 /// Appends `v`, in 1 to 10 bytes.
+#[inline]
 pub fn write(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let low = u8::try_from(v & 0x7f).unwrap_or_default();
@@ -39,12 +40,14 @@ pub fn read(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// The number of bytes [`write`](fn@write) appends for `v`: 1 to 10.
 #[must_use]
+#[inline]
 pub const fn len(v: u64) -> usize {
     ((64 - (v | 1).leading_zeros()) as usize).div_ceil(7)
 }
 
 /// Maps a signed number to an unsigned one, 0, -1, 1, -2, ... to 0, 1, 2, 3, ...: `(v << 1) ^ (v >> 63)`.
 #[must_use]
+#[inline]
 pub const fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)).cast_unsigned()
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::time::Duration;
 use std::{fs, io, thread};
 
@@ -655,9 +656,10 @@ impl Sink for Threads {
 
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
         let reader = batch.reader;
+        let barrier = Barrier::new(self.count);
         let results: Vec<[bool; 3]> = thread::scope(|scope| {
             let handles: Vec<_> = (0..self.count)
-                .map(|_| scope.spawn(|| read_a_lot(reader)))
+                .map(|_| scope.spawn(|| read_a_lot(reader, &barrier)))
                 .collect();
             handles
                 .into_iter()
@@ -670,14 +672,30 @@ impl Sink for Threads {
     }
 }
 
-/// Reads ways, relations and both pair indexes many times, saying which reads worked.
-fn read_a_lot(reader: &Reader<'_>) -> Vec<[bool; 3]> {
+/// What `read_a_lot` reads: ways, the relations with members, and the ways through nodes.
+type Reads = (Vec<WayRecord>, Vec<MemberRelation>, Vec<NodeWay>);
+
+fn reads(reader: &Reader<'_>) -> Option<Reads> {
+    Some((
+        reader.ways(&[10, 11, 12]).ok()?,
+        reader.relations_with(&[(Way, 10), (Node, 6)]).ok()?,
+        reader.ways_through(&[1, 2, 3]).ok()?,
+    ))
+}
+
+/// Reads ways, relations and both pair indexes many times, all threads starting together, saying for each read
+/// whether it gave what the first read of the thread did, which is not empty.
+fn read_a_lot(reader: &Reader<'_>, barrier: &Barrier) -> Vec<[bool; 3]> {
+    let first = reads(reader).expect("the first read works");
+    assert!(!first.0.is_empty() && !first.1.is_empty() && !first.2.is_empty());
+    barrier.wait();
     (0..200)
         .map(|_| {
+            let now = reads(reader);
             [
-                reader.ways(&[10, 11, 12]).is_ok_and(|w| !w.is_empty()),
-                reader.relations_with(&[(Way, 10), (Node, 6)]).is_ok(),
-                reader.ways_through(&[1, 2, 3]).is_ok_and(|w| !w.is_empty()),
+                now.as_ref().is_some_and(|n| n.0 == first.0),
+                now.as_ref().is_some_and(|n| n.1 == first.1),
+                now.as_ref().is_some_and(|n| n.2 == first.2),
             ]
         })
         .collect()
@@ -698,9 +716,10 @@ fn the_reader_inside_apply_is_safe_from_several_threads() {
     assert_eq!((sink.failed, sink.done), (0, 2 * 8 * 200 * 3));
     // The reader outside `apply` too
     let reader = state.reader().unwrap();
+    let barrier = Barrier::new(8);
     let results: Vec<_> = thread::scope(|scope| {
         let handles: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| read_a_lot(&reader)))
+            .map(|_| scope.spawn(|| read_a_lot(&reader, &barrier)))
             .collect();
         handles
             .into_iter()

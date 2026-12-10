@@ -186,13 +186,9 @@ impl Source {
         match self {
             Self::Memory(it) => Ok(it.next()),
             Self::File(r) => {
-                let mut b = [0; 16];
-                match r.read_exact(&mut b) {
-                    Ok(()) => {
-                        let (a, c) = b.split_at(8);
-                        let at = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap_or_default());
-                        Ok(Some((at(a), at(c))))
-                    }
+                let (mut a, mut c) = ([0; 8], [0; 8]);
+                match r.read_exact(&mut a).and_then(|()| r.read_exact(&mut c)) {
+                    Ok(()) => Ok(Some((u64::from_le_bytes(a), u64::from_le_bytes(c)))),
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
                     Err(e) => Err(e),
                 }

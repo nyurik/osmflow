@@ -29,7 +29,7 @@ impl Codec for Pairs {
     fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Pair>> {
         let mut b = Cursor::new(bytes);
         let mut out = Vec::new();
-        let mut key = block * BLOCK;
+        let mut key = block.checked_mul(BLOCK)?;
         while !b.is_empty() {
             key = key.checked_add(b.varint()?)?;
             let mut id = 0_u64;
@@ -88,7 +88,8 @@ impl PairIndex {
     /// Removes the pairs `remove` and adds `add`, both sorted, in `txn`.
     ///
     /// # Errors
-    /// If `redb` fails to read or write.
+    /// If `redb` fails to read or write, or a block of the table that the pairs change is damaged
+    /// ([`StateStoreError::Damaged`]).
     pub(crate) fn apply(
         &self,
         txn: &WriteTransaction,

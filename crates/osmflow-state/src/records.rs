@@ -43,7 +43,7 @@ impl Codec for Records {
     fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Record>> {
         let mut b = Cursor::new(bytes);
         let mut out = Vec::new();
-        let mut id = block * BLOCK;
+        let mut id = block.checked_mul(BLOCK)?;
         while !b.is_empty() {
             id = id.checked_add(b.varint()?)?;
             out.push(Record {
@@ -303,7 +303,7 @@ impl WayRecord {
         } else {
             None
         };
-        Some(Self {
+        c.is_empty().then_some(Self {
             id: r.id.cast_signed(),
             nodes,
             area: flags & AREA != 0,
@@ -334,7 +334,7 @@ impl RelationRecord {
         } else {
             None
         };
-        Some(Self {
+        c.is_empty().then_some(Self {
             id: r.id.cast_signed(),
             members,
             area: flags & AREA != 0,
@@ -346,9 +346,11 @@ impl RelationRecord {
 impl NodeRecord {
     /// The node of a record; none if its payload is damaged.
     pub(crate) fn decode(r: &Record) -> Option<Self> {
-        Some(Self {
+        let mut c = Cursor::new(&r.payload);
+        let details = details(&mut c)?;
+        c.is_empty().then_some(Self {
             id: r.id.cast_signed(),
-            details: details(&mut Cursor::new(&r.payload))?,
+            details,
         })
     }
 }
@@ -360,6 +362,25 @@ mod tests {
     use osmflow::Member;
 
     use super::*;
+
+    #[test]
+    fn records_with_trailing_bytes_are_damaged() {
+        let mut payload = way_payload(
+            false,
+            [5, 3].into_iter(),
+            None::<(Empty<(&str, &str)>, &Meta)>,
+        );
+        let id = 7;
+        assert!(
+            WayRecord::decode(&Record {
+                id,
+                payload: payload.clone()
+            })
+            .is_some()
+        );
+        payload.push(0);
+        assert_eq!(WayRecord::decode(&Record { id, payload }), None);
+    }
 
     #[test]
     fn records_round_trip() {
