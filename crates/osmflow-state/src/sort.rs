@@ -6,6 +6,7 @@
 //! made ready while the one before is being written.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -77,8 +78,16 @@ pub(crate) struct Sorter {
 impl Sorter {
     /// A sorter whose ranges are `1 << shift` keys wide, at most 32 bits, and whose file is an unnamed temporary file
     /// in `dir`.
+    ///
+    /// The environment variable `OSMFLOW_STATE_SORT_LIMITS`, `<stage bytes>,<budget bytes>,<part records>`, replaces the
+    /// limits of memory, so that a small file can be made to go through the temporary file and the parts a planet does:
+    /// for tests and measurements.
     pub(crate) fn new(dir: &Path, shift: u32) -> Self {
-        Self::with_limits(dir, shift, [STAGE, BUDGET, PART])
+        let limits = env::var("OSMFLOW_STATE_SORT_LIMITS").ok().and_then(|v| {
+            let mut n = v.split(',').map(|n| n.trim().parse::<usize>().ok());
+            Some([n.next()??, n.next()??, n.next()??])
+        });
+        Self::with_limits(dir, shift, limits.unwrap_or([STAGE, BUDGET, PART]))
     }
 
     fn with_limits(dir: &Path, shift: u32, [stage, budget, part]: [usize; 3]) -> Self {
@@ -240,7 +249,7 @@ impl Sorted {
     fn read(&self, current: &Current, from: u64, to: u64) -> io::Result<Vec<Record>> {
         let base = current.index << self.shift;
         let decode = |bytes: &[u8], out: &mut Vec<Record>| {
-            for r in bytes.chunks_exact(WIDTH) {
+            for r in bytes.as_chunks::<WIDTH>().0 {
                 let place = u64::from(u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
                 if (from..to).contains(&place) {
                     let id = [r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]];
@@ -303,7 +312,8 @@ impl iter::FusedIterator for Sorted {}
 /// same file.
 #[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset)
 }
 
 /// Reads `buf.len()` bytes of `file` from `offset`; the file is only read once all of it is written.
@@ -323,8 +333,6 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-
-    use rayon::prelude::*;
 
     use super::*;
 
@@ -353,9 +361,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sorter = Sorter::new(dir.path(), 8);
         sorter.extend([(300, 2), (5, 9), (5, 9), (5, 1)]).unwrap();
-        let sorted = sorter.finish();
-        assert!(sorted.file.is_none());
-        assert_eq!(collect(sorted), (vec![(5, 1), (5, 9), (300, 2)], 2));
+        let out = sorter.finish();
+        assert!(out.file.is_none());
+        assert_eq!(collect(out), (vec![(5, 1), (5, 9), (300, 2)], 2));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -403,11 +411,11 @@ mod tests {
         for chunk in records.chunks(100) {
             sorter.extend(chunk.iter().copied()).unwrap();
         }
-        let sorted = sorter.finish();
-        assert!(sorted.file.is_some());
+        let out = sorter.finish();
+        assert!(out.file.is_some());
         let mut seen = Vec::new();
         let mut last_block = None;
-        for part in sorted {
+        for part in out {
             let part = part.unwrap();
             assert!(part.windows(2).all(|w| w[0] < w[1]));
             let (first, last) = (part[0].0 / BLOCK, part[part.len() - 1].0 / BLOCK);
@@ -433,16 +441,15 @@ mod tests {
                 sorter.extend(chunk.iter().copied()).unwrap();
             }
         });
-        let sorted = sorter.finish();
-        assert!(sorted.file.is_some());
+        let out = sorter.finish();
+        assert!(out.file.is_some());
         assert!(
-            sorted
-                .ranges
+            out.ranges
                 .as_slice()
                 .iter()
                 .all(|(_, r)| r.pieces.len() > 1)
         );
-        assert_eq!(collect(sorted).0, sorted_unique(records));
+        assert_eq!(collect(out).0, sorted_unique(records));
     }
 
     #[test]

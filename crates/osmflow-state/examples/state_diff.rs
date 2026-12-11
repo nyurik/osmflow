@@ -3,6 +3,13 @@
 //! Every table of the files is read in key order, and each key and value is compared. The `meta` table is compared
 //! except for the keys that hold an import's own identity. The exit code is 1 if anything differs.
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command line tool"
+)]
+
+use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -32,7 +39,10 @@ fn compare_blocks(a: &Database, b: &Database, name: &'static str) -> Result<u64,
     let (ta, tb) = (ra.open_table(def), rb.open_table(def));
     let (ta, tb) = match (ta, tb) {
         (Ok(ta), Ok(tb)) => (ta, tb),
-        (Err(redb::TableError::TableDoesNotExist(_)), Err(redb::TableError::TableDoesNotExist(_))) => {
+        (
+            Err(redb::TableError::TableDoesNotExist(_)),
+            Err(redb::TableError::TableDoesNotExist(_)),
+        ) => {
             println!("{name}: absent in both");
             return Ok(0);
         }
@@ -58,7 +68,11 @@ fn compare_blocks(a: &Database, b: &Database, name: &'static str) -> Result<u64,
             }
             (a, b) => {
                 different += 1;
-                println!("{name}: one table ends first (a more: {}, b more: {})", a.is_some(), b.is_some());
+                println!(
+                    "{name}: one table ends first (a more: {}, b more: {})",
+                    a.is_some(),
+                    b.is_some()
+                );
                 break;
             }
         }
@@ -97,7 +111,7 @@ fn compare_meta(a: &Database, b: &Database) -> Result<u64, redb::Error> {
 }
 
 fn main() -> Result<ExitCode, redb::Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = env::args().skip(1).collect();
     let [a, b] = args.as_slice() else {
         eprintln!("usage: state_diff <state dir A> <state dir B>");
         return Ok(ExitCode::from(2));

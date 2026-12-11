@@ -159,18 +159,19 @@ impl PairIndex {
         let (mut count, mut uncommitted) = (0, 0);
         for part in parts {
             let (pairs, blocks) = part?;
-            let open = match txn.take() {
-                Some(t) => txn.insert(t),
-                None => {
-                    let mut t = db.begin_write()?;
-                    t.set_durability(Durability::None)?;
-                    txn.insert(t)
-                }
+            let open = if let Some(t) = txn.take() {
+                txn.insert(t)
+            } else {
+                let mut t = db.begin_write()?;
+                t.set_durability(Durability::None)?;
+                txn.insert(t)
             };
             self.0.insert_encoded(open, &blocks)?;
             count += pairs as u64;
             uncommitted += pairs;
-            if uncommitted >= CHUNK && let Some(t) = txn.take() {
+            if uncommitted >= CHUNK
+                && let Some(t) = txn.take()
+            {
                 t.commit()?;
                 uncommitted = 0;
             }
