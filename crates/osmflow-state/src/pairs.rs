@@ -124,8 +124,9 @@ impl PairIndex {
     /// of whole blocks; returns the number of pairs. A thread encodes the blocks of a part while this one writes
     /// those of the part before, and commits after about [`CHUNK`] pairs, without waiting for the disk. `last` runs
     /// in the last commit, which is durable: what it writes, such as an identity, tells that the index is whole, so
-    /// it runs only once the thread has said that it gave every part: a thread that stops, or panics, without it
-    /// leaves an error, and nothing that tells the index whole.
+    /// it runs only once the thread has said that it gave every part. A thread that stops without it is an error;
+    /// one that panics makes this panic too, as the scope re-raises it; and either way nothing that tells the index
+    /// whole is committed.
     ///
     /// # Errors
     /// If reading a part or writing the index fails, or the thread encoding the parts stops early.
@@ -253,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_panics_leaves_an_error_and_not_a_last_commit() {
+    fn a_thread_that_panics_makes_fill_panic_and_commits_no_last() {
         let dir = tempfile::tempdir().unwrap();
         let db = database(&dir);
         let mut ran = false;
@@ -270,8 +271,7 @@ mod tests {
                 Ok(())
             })
         }));
-        // The scope re-raises the panic, and `last` never ran
-        assert!(outcome.is_err() || outcome.is_ok_and(|r| r.is_err()));
+        assert!(outcome.is_err(), "the scope re-raises the thread's panic");
         assert!(!ran, "an index that is not whole was told whole");
     }
 

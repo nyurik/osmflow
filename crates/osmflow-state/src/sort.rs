@@ -42,7 +42,7 @@ static IN_EFFECT: Once = Once::new();
 /// The limits `value` of the variable sets: `<stage>,<budget>,<part>`, exactly three, each a whole number that is not
 /// zero, as bytes for the first two, with an optional suffix `K`, `M` or `G` for 1024 times as many, 1024 squared or
 /// 1024 cubed, and as records for the third, which is at least 256, a block of keys.
-fn limits_from(value: &str) -> io::Result<[usize; 3]> {
+pub(crate) fn limits_from(value: &str) -> io::Result<[usize; 3]> {
     let invalid = |why: String| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -81,6 +81,27 @@ fn limits_from(value: &str) -> io::Result<[usize; 3]> {
         )));
     }
     Ok([number(stage)?, number(budget)?, part])
+}
+
+/// The limits of memory of a sort: those of the environment variable `OSMFLOW_STATE_SORT_LIMITS`, which replace them
+/// so that a small file can be made to go through the temporary file and the parts a planet does, for tests and
+/// measurements; see [`limits_from`]. It touches no file, so it can be asked for before anything is changed.
+///
+/// # Errors
+/// If the variable is set to something that is not valid.
+pub(crate) fn env_limits() -> io::Result<[usize; 3]> {
+    match env::var(LIMITS_VAR) {
+        Ok(value) => {
+            let limits = limits_from(&value)?;
+            IN_EFFECT.call_once(|| warn!(value, "{LIMITS_VAR} is set: the sort uses these limits"));
+            Ok(limits)
+        }
+        Err(env::VarError::NotPresent) => Ok([STAGE, BUDGET, PART]),
+        Err(e) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{LIMITS_VAR}: {e}"),
+        )),
+    }
 }
 
 /// A record to sort, by its first number, then its second: a (node, way) pair of the reverse index, or a member and a
@@ -128,33 +149,7 @@ pub(crate) struct Sorter {
 
 impl Sorter {
     /// A sorter whose ranges are `1 << shift` keys wide, from 8 to 32 bits, and whose file is an unnamed temporary
-    /// file in `dir`.
-    ///
-    /// The environment variable `OSMFLOW_STATE_SORT_LIMITS` replaces the limits of memory, so that a small file can be
-    /// made to go through the temporary file and the parts a planet does, for tests and measurements; see
-    /// [`limits_from`].
-    ///
-    /// # Errors
-    /// If the variable is set to something that is not valid.
-    pub(crate) fn new(dir: &Path, shift: u32) -> io::Result<Self> {
-        let limits = match env::var(LIMITS_VAR) {
-            Ok(value) => {
-                let limits = limits_from(&value)?;
-                IN_EFFECT
-                    .call_once(|| warn!(value, "{LIMITS_VAR} is set: the sort uses these limits"));
-                limits
-            }
-            Err(env::VarError::NotPresent) => [STAGE, BUDGET, PART],
-            Err(e) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{LIMITS_VAR}: {e}"),
-                ));
-            }
-        };
-        Ok(Self::with_limits(dir, shift, limits))
-    }
-
+    /// file in `dir`, with `limits` of memory: [`env_limits`] for an import.
     pub(crate) fn with_limits(dir: &Path, shift: u32, [stage, budget, part]: [usize; 3]) -> Self {
         assert!(
             (BLOCK.trailing_zeros()..=MAX_SHIFT).contains(&shift),
@@ -340,14 +335,16 @@ impl Sorted {
                     read_exact_at(file, &mut bytes, at)?;
                 }
                 // The part's share of the piece, by its share of the range's keys, and some more
-                let share =
-                    u64::try_from(len / WIDTH).unwrap_or(0) * (to - from).min(width) / width;
+                let share = u128::try_from(len / WIDTH).unwrap_or(0)
+                    * u128::from((to - from).min(width))
+                    / u128::from(width);
                 let mut out = Vec::with_capacity(usize::try_from(share + share / 8).unwrap_or(0));
                 decode(&bytes, &mut out);
                 Ok(out)
             })
             .collect::<io::Result<_>>()?;
-        let mut records = Vec::with_capacity(pieces.iter().map(Vec::len).sum());
+        let tail = current.range.tail.len() / WIDTH;
+        let mut records = Vec::with_capacity(pieces.iter().map(Vec::len).sum::<usize>() + tail);
         for piece in pieces {
             records.extend(piece);
         }

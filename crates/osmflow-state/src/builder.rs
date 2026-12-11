@@ -24,7 +24,7 @@ use crate::records::{
     Record, Records, member_key, meta_of, node_payload, relation_is_area, relation_payload,
     way_payload,
 };
-use crate::sort::Sorter;
+use crate::sort::{Sorter, env_limits};
 use crate::update::way_pairs;
 use crate::{ReplicationStart, StateStoreError, replication_start};
 
@@ -201,6 +201,14 @@ fn write_records(
             break;
         }
     }
+    #[cfg(test)]
+    if cancel.load(Ordering::Relaxed) {
+        use std::time::Duration;
+
+        use crate::tests::EXIT_DELAY_MS;
+        // Lets a test see that dropping the builder waits for this thread
+        thread::sleep(Duration::from_millis(EXIT_DELAY_MS.load(Ordering::Relaxed)));
+    }
     w
 }
 
@@ -283,7 +291,18 @@ impl StateBuilder {
         tags: bool,
         start: ReplicationStart,
     ) -> Result<Self, StateStoreError> {
-        let dir = dir.as_ref();
+        Self::create_with(dir.as_ref(), tags, start, env_limits())
+    }
+
+    /// [`create`](Self::create) with the limits of the sorts, or why they are not valid, which is found before the
+    /// state that is there is touched.
+    pub(crate) fn create_with(
+        dir: &Path,
+        tags: bool,
+        start: ReplicationStart,
+        limits: io::Result<[usize; 3]>,
+    ) -> Result<Self, StateStoreError> {
+        let limits = limits?;
         fs::create_dir_all(dir)?;
         ensure_unused(dir)?;
         remove_node_file(&dir.join(NODES_FILE))?;
@@ -298,8 +317,8 @@ impl StateBuilder {
             commit_bytes: COMMIT_BYTES,
             db: Arc::new(db),
             store: PagedStore::open(dir.join(NODES_FILE))?,
-            node_ways: Sorter::new(dir, NODE_RANGE_SHIFT)?,
-            member_relations: Sorter::new(dir, MEMBER_RANGE_SHIFT)?,
+            node_ways: Sorter::with_limits(dir, NODE_RANGE_SHIFT, limits),
+            member_relations: Sorter::with_limits(dir, MEMBER_RANGE_SHIFT, limits),
             nodes: 0,
             counts: [const { AtomicU64::new(0) }; 3],
         })

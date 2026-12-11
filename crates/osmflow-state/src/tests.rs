@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use std::{fs, io, thread};
@@ -18,6 +19,7 @@ use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
 use crate::meta::{Journal, Position, write_journal};
+use crate::sort::limits_from;
 use crate::state::{SinkHas, sink_has};
 use crate::{
     Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
@@ -1863,16 +1865,51 @@ fn the_failure_of_the_record_writer_is_kept_and_finish_commits_nothing() {
     assert!(State::open(state_dir(dir.path())).is_err());
 }
 
+/// How long a record writer that was cancelled keeps its database open before it ends, in milliseconds.
+pub(crate) static EXIT_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
 #[test]
-fn a_builder_dropped_in_the_middle_lets_go_of_its_files() {
+fn a_builder_dropped_in_the_middle_waits_for_its_writer_and_lets_go_of_its_files() {
     let dir = TempDir::new().unwrap();
     let builder = builder_with_nodes(dir.path());
     push_ways(&builder, dir.path(), "ways.osm.pbf", 1000..1600).unwrap();
+    // The writer, once cancelled, holds the database for this long: a drop that did not wait for it would leave the
+    // files in use for the `create` after it. Other tests that drop a builder wait this long too.
+    EXIT_DELAY_MS.store(300, Ordering::Relaxed);
     drop(builder);
-    // The thread that wrote the records is gone, and the state it was filling is not one that opens
+    EXIT_DELAY_MS.store(0, Ordering::Relaxed);
+    // The state it was filling is not one that opens
     assert!(State::open(state_dir(dir.path())).is_err());
     let again = builder_with_nodes(dir.path());
     push_ways(&again, dir.path(), "ways.osm.pbf", 1000..1600).unwrap();
     again.finish().unwrap();
     State::open(state_dir(dir.path())).unwrap();
+}
+
+#[test]
+fn limits_that_are_not_valid_fail_before_the_state_that_is_there_is_touched() {
+    let dir = TempDir::new().unwrap();
+    let builder = builder_with_nodes(dir.path());
+    push_ways(&builder, dir.path(), "ways.osm.pbf", 1000..1600).unwrap();
+    builder.finish().unwrap();
+    let before = fs::read(state_dir(dir.path()).join("state.redb")).unwrap();
+    let start = ReplicationStart {
+        url: None,
+        sequence: 100,
+        timestamp: None,
+    };
+    let bad = limits_from("1,2");
+    let error = StateBuilder::create_with(&state_dir(dir.path()), false, start, bad).err();
+    assert!(
+        error
+            .unwrap()
+            .to_string()
+            .contains("OSMFLOW_STATE_SORT_LIMITS")
+    );
+    assert_eq!(
+        fs::read(state_dir(dir.path()).join("state.redb")).unwrap(),
+        before
+    );
+    let state = State::open(state_dir(dir.path())).unwrap();
+    assert_eq!(state.reader().unwrap().ways_in(..).count(), 600);
 }
