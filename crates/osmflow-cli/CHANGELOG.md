@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.17.0...osmflow-cli-v0.18.0) - 2026-12-11
+
+### Added
+
+- *(state)* [**breaking**] re-batch a pending batch the sink lacks with the current max_diffs ([#84](https://github.com/nyurik/osmflow/pull/84))
+
 ## [0.17.0](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.16.2...osmflow-cli-v0.17.0) - 2026-12-10
 
 ### Added
