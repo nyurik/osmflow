@@ -171,8 +171,14 @@ impl StateBuilder {
     /// # Errors
     /// If the file cannot be read or is not sorted, or the node file cannot be written.
     pub fn load_nodes(&mut self, pbf: &PbfReader) -> Result<u64, StateStoreError> {
+        let t = Instant::now();
         self.nodes = pbf.load_nodes(&mut self.store)?;
         self.store.preload()?;
+        info!(
+            nodes = self.nodes,
+            secs = t.elapsed().as_secs_f32(),
+            "loaded the nodes"
+        );
         Ok(self.nodes)
     }
 
@@ -254,7 +260,13 @@ impl StateBuilder {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         writer.commit()?;
-        NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
+        info!(secs = t.elapsed().as_secs_f32(), "committed the records");
+        let pairs = NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
+        info!(
+            pairs,
+            secs = t.elapsed().as_secs_f32(),
+            "filled the ways through nodes"
+        );
         self.store.set_metadata(ID_KEY, &self.id.to_le_bytes())?;
         self.store.commit(IMPORT_REVISION)?;
         let meta = Meta {
@@ -271,9 +283,14 @@ impl StateBuilder {
             next: IMPORT_REVISION + 1,
             journal: None,
         };
-        MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
+        let pairs = MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
             meta::write_all(txn, &meta)
         })?;
+        info!(
+            pairs,
+            secs = t.elapsed().as_secs_f32(),
+            "filled the relations with each member"
+        );
         let [tagged_nodes, ways, relations] = self.counts.map(AtomicU64::into_inner);
         info!(secs = t.elapsed().as_secs_f32(), "finished the state");
         Ok(ImportStats {
@@ -307,7 +324,9 @@ impl StateBuilder {
         )?;
         let mut builder = Self::create(dir, opts.tags, start)?;
         builder.load_nodes(&reader)?;
+        let t = Instant::now();
         reader.par_unordered(Select::all(), |block| Ok(builder.push(&block)?))?;
+        info!(secs = t.elapsed().as_secs_f32(), "pushed the blocks");
         builder.finish()
     }
 }
