@@ -1,224 +1,297 @@
-//! Sorting more records than fit in memory: runs of a fixed number of records are sorted and written to temporary files, then
-//! merged.
+//! Sorting more records than fit in memory: records are partitioned by the range their first number is in, each
+//! range's records are gathered in a file, and a range is sorted in memory when it is needed.
+//!
+//! The ranges are of a fixed width, so the order of ranges is the order of keys, and the sorted ranges, one after the
+//! other, are the sorted records: there is no merge. A range is read and sorted on all threads, so the next one can be
+//! made ready while the one before is being written.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::{iter, mem, vec};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
-use rayon::ThreadPoolBuilder;
-use rayon::slice::ParallelSliceMut as _;
+use rayon::prelude::*;
+use tempfile::tempfile_in;
 
-/// Records kept in memory before a run is written out: 1 GiB.
-const RUN: usize = 1 << 26;
+use crate::blocks::BLOCK;
 
-/// A record to sort, by its first number, then its second: a (node, way) pair of the reverse index, or a node and its
-/// packed location.
+/// Bytes a range gathers in memory before they are written out: 1 MiB.
+const STAGE: usize = 1 << 20;
+/// Bytes gathered in memory across all ranges, after which the range that was added to is written out whatever its
+/// size: 1 GiB.
+const BUDGET: usize = 1 << 30;
+/// Records of a part, at most, when a range has more: 16 Mi, 256 MiB when sorted. A range with more is read and sorted
+/// in several parts, of whole blocks.
+const PART: usize = 1 << 24;
+/// Bytes of a record in a range: the low 32 bits of its first number, and its second number.
+const WIDTH: usize = 12;
+/// The most bits a range's width can have, so that a record's place in its range fits 32 bits.
+const MAX_SHIFT: u32 = 32;
+
+/// A record to sort, by its first number, then its second: a (node, way) pair of the reverse index, or a member and a
+/// relation that has it.
 pub(crate) type Record = (u64, u64);
+
+/// What a range has: the bytes it gathered that are not written out yet, and where the others are in the file.
+#[derive(Default)]
+struct Range {
+    tail: Vec<u8>,
+    /// The offset and length of each piece written to the file.
+    pieces: Vec<(u64, usize)>,
+}
+
+impl Range {
+    fn records(&self) -> usize {
+        (self.tail.len() + self.pieces.iter().map(|p| p.1).sum::<usize>()) / WIDTH
+    }
+}
+
+/// The file the ranges' pieces are appended to, made when the first is.
+#[derive(Default)]
+struct Spill {
+    file: Option<File>,
+    len: u64,
+}
 
 /// Collects records from any thread; [`finish`](Self::finish) gives them sorted, without duplicates.
 ///
-/// A full run goes to a writer thread, which sorts it on a thread pool of its own and writes it out. The threads that
-/// add records may be the global pool's, as an import's are: a thread waiting there for a sort could take up their
-/// jobs, which add records, and the global pool runs its own queued jobs before a sort handed to it. At most three
-/// runs are in memory: the one being written, a full one being handed over, and the next.
+/// A record goes into the range of its first number's high bits, which is a fixed number of keys wide. A range keeps
+/// what it gets in memory, and when that is a megabyte, or the ranges together have a gigabyte, it is appended to one
+/// temporary file. The file takes 12 bytes for each record. A thread that adds records takes a range's lock only to
+/// add to it, one range at a time, and the file's lock to write a piece.
 pub(crate) struct Sorter {
-    run_size: usize,
-    run: Mutex<Vec<Record>>,
-    /// Held while a full run is handed to the writer, which takes one when it has written the one before.
-    to_writer: Mutex<Sender<Vec<Record>>>,
-    writer: JoinHandle<Vec<File>>,
-    /// The writer's error, which stops it.
-    failed: Arc<Mutex<Option<io::Error>>>,
+    shift: u32,
+    stage: usize,
+    budget: usize,
+    part: usize,
+    dir: PathBuf,
+    ranges: RwLock<BTreeMap<u64, Arc<Mutex<Range>>>>,
+    spill: Mutex<Spill>,
+    /// Bytes in memory across all ranges.
+    staged: AtomicUsize,
 }
 
 impl Sorter {
-    /// A sorter whose runs go into unnamed temporary files in `dir`.
-    pub(crate) fn new(dir: &Path) -> io::Result<Self> {
-        Self::with_run(dir, RUN)
+    /// A sorter whose ranges are `1 << shift` keys wide, at most 32 bits, and whose file is an unnamed temporary file
+    /// in `dir`.
+    pub(crate) fn new(dir: &Path, shift: u32) -> Self {
+        Self::with_limits(dir, shift, [STAGE, BUDGET, PART])
     }
 
-    fn with_run(dir: &Path, run_size: usize) -> io::Result<Self> {
-        let (tx, rx) = bounded(0);
-        let failed = Arc::new(Mutex::new(None));
-        let (dir, slot) = (dir.to_path_buf(), Arc::clone(&failed));
-        let writer = thread::Builder::new()
-            .name("osmflow-sort".to_owned())
-            .spawn(move || {
-                write_runs(&dir, &rx).unwrap_or_else(|e| {
-                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
-                    Vec::new()
-                })
-            })?;
-        Ok(Self {
-            run_size,
-            run: Mutex::new(Vec::new()),
-            to_writer: Mutex::new(tx),
-            writer,
-            failed,
-        })
+    fn with_limits(dir: &Path, shift: u32, [stage, budget, part]: [usize; 3]) -> Self {
+        assert!(shift <= MAX_SHIFT, "a range of 2^{shift} keys is too wide");
+        Self {
+            shift,
+            stage,
+            budget,
+            part,
+            dir: dir.to_path_buf(),
+            ranges: RwLock::default(),
+            spill: Mutex::default(),
+            staged: AtomicUsize::new(0),
+        }
     }
 
-    /// Adds `records`. A full run is handed to the writer, while other threads go on adding to the next; a thread
-    /// that fills that one too waits for the writer to take it.
+    /// Adds `records`, from any thread.
+    ///
+    /// # Errors
+    /// If a piece cannot be written to the file.
     pub(crate) fn extend(&self, records: impl IntoIterator<Item = Record>) -> io::Result<()> {
-        if !self.add(records) {
-            return Ok(());
+        let mut records: Vec<Record> = records.into_iter().collect();
+        // A way that has a node twice is common: closed ways
+        records.sort_unstable();
+        records.dedup();
+        let mask = (1_u64 << self.shift) - 1;
+        let mut packed = Vec::new();
+        for group in records.chunk_by(|a, b| a.0 >> self.shift == b.0 >> self.shift) {
+            packed.clear();
+            for &(key, id) in group {
+                packed.extend_from_slice(&low(key & mask).to_le_bytes());
+                packed.extend_from_slice(&id.to_le_bytes());
+            }
+            self.add(group[0].0 >> self.shift, &packed)?;
         }
-        let tx = self
-            .to_writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        Ok(())
+    }
+
+    /// Adds the packed `records` to range `index`, and writes the range out if it, or the ranges together, have too
+    /// many.
+    fn add(&self, index: u64, records: &[u8]) -> io::Result<()> {
+        let range = self.range(index);
         let full = {
-            let mut run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
-            // Handed over by another thread while this one waited
-            if run.len() < self.run_size {
-                return Ok(());
-            }
-            // With room for what waiting threads add past a full run
-            mem::replace(
-                &mut *run,
-                Vec::with_capacity(self.run_size + self.run_size / 16),
-            )
+            let mut r = range.lock().unwrap_or_else(PoisonError::into_inner);
+            r.tail.extend_from_slice(records);
+            let staged = self.staged.fetch_add(records.len(), Ordering::Relaxed) + records.len();
+            (r.tail.len() >= self.stage || staged > self.budget).then(|| mem::take(&mut r.tail))
         };
-        tx.send(full).map_err(|_| self.error())
-    }
-
-    /// Adds `records` to the run; whether it is full.
-    fn add(&self, records: impl IntoIterator<Item = Record>) -> bool {
-        let mut run = self.run.lock().unwrap_or_else(PoisonError::into_inner);
-        run.extend(records);
-        run.len() >= self.run_size
-    }
-
-    /// The writer's error, once it stopped.
-    fn error(&self) -> io::Error {
-        let failed = self
-            .failed
+        let Some(full) = full else { return Ok(()) };
+        self.staged.fetch_sub(full.len(), Ordering::Relaxed);
+        let at = self.append(&full)?;
+        range
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        failed.unwrap_or_else(|| io::Error::other("the thread writing sorted runs stopped"))
+            .pieces
+            .push((at, full.len()));
+        Ok(())
     }
 
-    /// The records added, sorted, without duplicates.
-    pub(crate) fn finish(self) -> io::Result<Sorted> {
-        drop(self.to_writer);
-        let files = self
-            .writer
-            .join()
-            .map_err(|_| io::Error::other("the thread writing sorted runs panicked"))?;
-        if let Some(e) = self
-            .failed
-            .lock()
+    fn range(&self, index: u64) -> Arc<Mutex<Range>> {
+        if let Some(r) = self
+            .ranges
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .get(&index)
         {
-            return Err(e);
+            return Arc::clone(r);
         }
-        let mut run = self
-            .run
+        let mut ranges = self.ranges.write().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(ranges.entry(index).or_default())
+    }
+
+    /// Appends `bytes` to the file, and returns where they start.
+    fn append(&self, bytes: &[u8]) -> io::Result<u64> {
+        let mut spill = self.spill.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = spill.len;
+        if spill.file.is_none() {
+            spill.file = Some(tempfile_in(&self.dir)?);
+        }
+        if let Some(file) = &mut spill.file {
+            file.write_all(bytes)?;
+        }
+        spill.len += bytes.len() as u64;
+        Ok(at)
+    }
+
+    /// The records added, sorted, without duplicates, as the parts [`Sorted`] gives.
+    pub(crate) fn finish(self) -> Sorted {
+        let ranges: Vec<(u64, Range)> = self
+            .ranges
             .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        run.par_sort_unstable();
-        run.dedup();
-        let mut sources: Vec<Source> = files
+            .unwrap_or_else(PoisonError::into_inner)
             .into_iter()
-            .map(|f| Source::File(BufReader::with_capacity(1 << 20, f)))
+            .map(|(index, range)| {
+                let range = Arc::into_inner(range).unwrap_or_default();
+                (
+                    index,
+                    range.into_inner().unwrap_or_else(PoisonError::into_inner),
+                )
+            })
             .collect();
-        sources.push(Source::Memory(run.into_iter()));
-        let mut heap = BinaryHeap::new();
-        for (i, s) in sources.iter_mut().enumerate() {
-            if let Some(p) = s.next()? {
-                heap.push(Reverse((p, i)));
-            }
+        let file = self
+            .spill
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .file;
+        Sorted {
+            shift: self.shift,
+            part: self.part,
+            file,
+            ranges: ranges.into_iter(),
+            current: None,
         }
-        Ok(Sorted {
-            sources,
-            heap,
-            last: None,
+    }
+}
+
+/// The part of a key that is its place in its range, which fits 32 bits.
+fn low(place: u64) -> u32 {
+    u32::try_from(place).unwrap_or(u32::MAX)
+}
+
+/// The range being read, in parts of `step` keys.
+struct Current {
+    index: u64,
+    range: Range,
+    /// Where the next part starts, in keys from the start of the range.
+    next: u64,
+    step: u64,
+}
+
+/// The sorted records of a [`Sorter`], in parts: each is sorted, without duplicates, and not empty, and its keys are
+/// below those of the next part. A part has whole [`BLOCK`]s of keys. Reading and sorting a part uses all threads.
+pub(crate) struct Sorted {
+    shift: u32,
+    part: usize,
+    file: Option<File>,
+    ranges: vec::IntoIter<(u64, Range)>,
+    current: Option<Current>,
+}
+
+impl Sorted {
+    /// The next range, as its first part is to be read.
+    fn start(&mut self) -> Option<Current> {
+        let (index, range) = self.ranges.next()?;
+        // The number of parts the range's records make, and the keys of each: a whole number of blocks
+        let parts = u64::try_from(range.records().div_ceil(self.part)).unwrap_or(1);
+        let step = (1_u64 << self.shift)
+            .div_ceil(parts.max(1))
+            .next_multiple_of(BLOCK);
+        Some(Current {
+            index,
+            range,
+            next: 0,
+            step,
         })
     }
-}
 
-/// The writer: each run received sorted, on a pool made for the first, and written to a temporary file in `dir`.
-fn write_runs(dir: &Path, runs: &Receiver<Vec<Record>>) -> io::Result<Vec<File>> {
-    let mut pool = None;
-    let mut files = Vec::new();
-    for mut run in runs {
-        if pool.is_none() {
-            pool = Some(
-                ThreadPoolBuilder::new()
-                    .thread_name(|i| format!("osmflow-sort-{i}"))
-                    .build()
-                    .map_err(io::Error::other)?,
-            );
-        }
-        if let Some(pool) = &pool {
-            pool.install(|| run.par_sort_unstable());
-        }
-        run.dedup();
-        let mut w = BufWriter::with_capacity(1 << 20, tempfile::tempfile_in(dir)?);
-        for (a, b) in run {
-            w.write_all(&a.to_le_bytes())?;
-            w.write_all(&b.to_le_bytes())?;
-        }
-        let mut file = w.into_inner().map_err(io::IntoInnerError::into_error)?;
-        io::Seek::rewind(&mut file)?;
-        files.push(file);
-    }
-    Ok(files)
-}
-
-/// A sorted run: the one left in memory, or one written out.
-enum Source {
-    Memory(vec::IntoIter<Record>),
-    File(BufReader<File>),
-}
-
-impl Source {
-    fn next(&mut self) -> io::Result<Option<Record>> {
-        match self {
-            Self::Memory(it) => Ok(it.next()),
-            Self::File(r) => {
-                let (mut a, mut c) = ([0; 8], [0; 8]);
-                match r.read_exact(&mut a).and_then(|()| r.read_exact(&mut c)) {
-                    Ok(()) => Ok(Some((u64::from_le_bytes(a), u64::from_le_bytes(c)))),
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
-                    Err(e) => Err(e),
+    /// The records of `current` in the keys `from` to `to`, counted from the range's start, sorted.
+    fn read(&self, current: &Current, from: u64, to: u64) -> io::Result<Vec<Record>> {
+        let base = current.index << self.shift;
+        let decode = |bytes: &[u8], out: &mut Vec<Record>| {
+            for r in bytes.chunks_exact(WIDTH) {
+                let place = u64::from(u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
+                if (from..to).contains(&place) {
+                    let id = [r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]];
+                    out.push((base | place, u64::from_le_bytes(id)));
                 }
             }
+        };
+        let pieces: Vec<Vec<Record>> = current
+            .range
+            .pieces
+            .par_iter()
+            .map(|&(at, len)| {
+                let mut bytes = vec![0; len];
+                if let Some(file) = &self.file {
+                    read_exact_at(file, &mut bytes, at)?;
+                }
+                let mut out = Vec::with_capacity(len / WIDTH);
+                decode(&bytes, &mut out);
+                Ok(out)
+            })
+            .collect::<io::Result<_>>()?;
+        let mut records = Vec::with_capacity(pieces.iter().map(Vec::len).sum());
+        for piece in pieces {
+            records.extend(piece);
         }
+        decode(&current.range.tail, &mut records);
+        records.par_sort_unstable();
+        records.dedup();
+        Ok(records)
     }
-}
-
-/// The sorted records of a [`Sorter`].
-pub(crate) struct Sorted {
-    sources: Vec<Source>,
-    heap: BinaryHeap<Reverse<(Record, usize)>>,
-    last: Option<Record>,
 }
 
 impl Iterator for Sorted {
-    type Item = io::Result<Record>;
+    type Item = io::Result<Vec<Record>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let Reverse((pair, i)) = self.heap.pop()?;
-            match self.sources[i].next() {
-                Ok(Some(p)) => self.heap.push(Reverse((p, i))),
-                Ok(None) => {}
-                Err(e) => return Some(Err(e)),
+            let mut current = match self.current.take() {
+                Some(c) => c,
+                None => self.start()?,
+            };
+            if current.next >= 1 << self.shift {
+                continue;
             }
-            // Two runs can hold the same record
-            if self.last != Some(pair) {
-                self.last = Some(pair);
-                return Some(Ok(pair));
+            let (from, to) = (current.next, current.next.saturating_add(current.step));
+            current.next = to;
+            let part = self.read(&current, from, to);
+            self.current = Some(current);
+            match part {
+                Ok(records) if records.is_empty() => {}
+                part => return Some(part),
             }
         }
     }
@@ -226,29 +299,156 @@ impl Iterator for Sorted {
 
 impl iter::FusedIterator for Sorted {}
 
+/// Reads `buf.len()` bytes of `file` from `offset`, without moving the file's cursor, so that threads can read the
+/// same file.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Reads `buf.len()` bytes of `file` from `offset`; the file is only read once all of it is written.
+#[cfg(windows)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => done += n,
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use rayon::prelude::*;
 
     use super::*;
 
+    /// The records of every part, in order, and the number of parts.
+    fn collect(sorted: Sorted) -> (Vec<Record>, usize) {
+        let parts: Vec<Vec<Record>> = sorted.map(Result::unwrap).collect();
+        (parts.concat(), parts.len())
+    }
+
+    fn sorted_unique(mut records: Vec<Record>) -> Vec<Record> {
+        records.sort_unstable();
+        records.dedup();
+        records
+    }
+
     #[test]
-    fn runs_from_the_thread_pool_merge_in_order() {
+    fn nothing_added_gives_no_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::with_run(dir.path(), 100).unwrap();
-        // Rayon jobs add the same records, in chunks, as an import's do, so runs overlap and hold duplicates
+        let sorter = Sorter::new(dir.path(), 8);
+        sorter.extend([]).unwrap();
+        assert_eq!(collect(sorter.finish()), (vec![], 0));
+    }
+
+    #[test]
+    fn a_few_records_stay_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::new(dir.path(), 8);
+        sorter.extend([(300, 2), (5, 9), (5, 9), (5, 1)]).unwrap();
+        let sorted = sorter.finish();
+        assert!(sorted.file.is_none());
+        assert_eq!(collect(sorted), (vec![(5, 1), (5, 9), (300, 2)], 2));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn one_range_is_one_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::new(dir.path(), 32);
+        let records: Vec<Record> = (0..1000_u64).rev().map(|i| (i * 3, i % 7)).collect();
+        sorter.extend(records.iter().copied()).unwrap();
+        let (got, parts) = collect(sorter.finish());
+        assert_eq!(parts, 1);
+        assert_eq!(got, sorted_unique(records));
+    }
+
+    #[test]
+    fn keys_at_the_edges_of_ranges_go_to_the_range_they_are_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::new(dir.path(), 8);
+        // Ranges of 256 keys: 255 is the last of the first, 256 the first of the next, and far ones
+        let records = [
+            (511, 1),
+            (256, 2),
+            (255, 3),
+            (0, 4),
+            (512, 5),
+            (u64::MAX >> 1, 6),
+            (1 << 40, 7),
+            (1 << 40, 7),
+        ];
+        sorter.extend(records).unwrap();
+        let (got, parts) = collect(sorter.finish());
+        // 0 and 255, 256 and 511, 512, and the two far ones
+        assert_eq!(parts, 5);
+        assert_eq!(got, sorted_unique(records.to_vec()));
+    }
+
+    #[test]
+    fn a_range_with_too_many_records_is_read_in_parts_of_whole_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::with_limits(dir.path(), 16, [200, 1 << 20, 500]);
+        // 2000 keys, 3 records each, in one range of 65536 keys
+        let records: Vec<Record> = (0..6000_u64)
+            .map(|i| (i % 2000 * 31, i * 7919 % 100))
+            .collect();
+        for chunk in records.chunks(100) {
+            sorter.extend(chunk.iter().copied()).unwrap();
+        }
+        let sorted = sorter.finish();
+        assert!(sorted.file.is_some());
+        let mut seen = Vec::new();
+        let mut last_block = None;
+        for part in sorted {
+            let part = part.unwrap();
+            assert!(part.windows(2).all(|w| w[0] < w[1]));
+            let (first, last) = (part[0].0 / BLOCK, part[part.len() - 1].0 / BLOCK);
+            assert!(
+                last_block.is_none_or(|b| b < first),
+                "a block is in two parts"
+            );
+            last_block = Some(last);
+            seen.push(part.len());
+        }
+        assert!(seen.len() > 3, "{seen:?}");
+        assert_eq!(seen.iter().sum::<usize>(), sorted_unique(records).len());
+    }
+
+    #[test]
+    fn threads_adding_in_chunks_with_pieces_on_disk_sort_with_duplicates_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tiny pieces and a tiny budget, so records go through the file in many pieces
+        let sorter = Sorter::with_limits(dir.path(), 6, [120, 600, PART]);
         let records: Vec<Record> = (0..1000_u64).map(|i| (i * 7919 % 1000, i % 3)).collect();
         (0..8).into_par_iter().for_each(|_| {
             for chunk in records.chunks(7) {
                 sorter.extend(chunk.iter().copied()).unwrap();
             }
         });
-        let merged = sorter.finish().unwrap();
-        assert!(merged.sources.len() > 50, "{}", merged.sources.len());
-        let got: Vec<Record> = merged.map(Result::unwrap).collect();
-        let mut expected = records;
-        expected.sort_unstable();
-        expected.dedup();
-        assert_eq!(got, expected);
+        let sorted = sorter.finish();
+        assert!(sorted.file.is_some());
+        assert!(
+            sorted
+                .ranges
+                .as_slice()
+                .iter()
+                .all(|(_, r)| r.pieces.len() > 1)
+        );
+        assert_eq!(collect(sorted).0, sorted_unique(records));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_made_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = Sorter::with_limits(&dir.path().join("missing"), 8, [1, 1, PART]);
+        assert!(sorter.extend([(1, 1)]).is_err());
     }
 }

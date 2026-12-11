@@ -2,9 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use std::{fs, io};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
@@ -13,7 +16,7 @@ use osmflow::{AreaRules, Block, PbfReader, Select};
 use redb::{Database, Durability, WriteTransaction};
 use tracing::info;
 
-use crate::blocks::Blocks;
+use crate::blocks::{Blocks, Staged};
 use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, ensure_unused, random_id, remove_node_file};
 use crate::meta::{self, Meta, Position};
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
@@ -29,6 +32,13 @@ use crate::{ReplicationStart, StateStoreError, replication_start};
 const IMPORT_REVISION: u64 = 1;
 /// Bytes of records written in one commit while importing, at least.
 const COMMIT_BYTES: usize = 256 << 20;
+/// Blocks' records waiting for the thread that writes them: when it falls behind, pushing waits.
+const WRITE_QUEUE: usize = 32;
+/// The width of the key ranges that the pairs of ways through nodes are partitioned in, as a power of 2: 16 Mi nodes,
+/// so about a thousand ranges for the planet.
+const NODE_RANGE_SHIFT: u32 = 24;
+/// The same for the relations that have members, whose keys are 4 times their IDs.
+const MEMBER_RANGE_SHIFT: u32 = 26;
 
 /// How to import.
 #[derive(Debug, Clone)]
@@ -68,12 +78,86 @@ pub struct ImportStats {
 }
 
 /// The write transaction of the records, if one is open, and the bytes written in it.
+#[derive(Default)]
 struct Writer {
     txn: Option<WriteTransaction>,
     bytes: usize,
 }
 
+/// The staged records of a block's nodes, ways and relations, with the tables they go into.
+type Bundle = [(&'static Blocks<Records>, Staged<Records>); 3];
+
+/// The thread that writes the records of pushed blocks into `state.redb`, so that the threads that push do not wait
+/// for the writes and the commits.
+struct RecordWriter {
+    queue: Sender<Bundle>,
+    thread: JoinHandle<Writer>,
+    /// What stopped the thread, if it did.
+    failed: Arc<Mutex<Option<StateStoreError>>>,
+}
+
+impl RecordWriter {
+    fn spawn(db: &Arc<Database>, commit_bytes: usize) -> io::Result<Self> {
+        let (queue, bundles) = bounded(WRITE_QUEUE);
+        let failed = Arc::new(Mutex::new(None));
+        let (db, slot) = (Arc::clone(db), Arc::clone(&failed));
+        let thread = thread::Builder::new()
+            .name("osmflow-records".to_owned())
+            .spawn(move || write_records(&db, &bundles, commit_bytes, &slot))?;
+        Ok(Self {
+            queue,
+            thread,
+            failed,
+        })
+    }
+
+    /// The error that stopped the thread.
+    fn error(&self) -> StateStoreError {
+        let failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        failed.unwrap_or_else(|| io::Error::other("the thread writing records stopped").into())
+    }
+}
+
+/// Writes the bundles it receives, in the order it gets them, until the queue is closed or a write fails; returns the
+/// writer, whose last transaction is not committed.
+fn write_records(
+    db: &Database,
+    bundles: &Receiver<Bundle>,
+    commit_bytes: usize,
+    failed: &Mutex<Option<StateStoreError>>,
+) -> Writer {
+    let mut w = Writer::default();
+    for bundle in bundles {
+        if let Err(e) = w.write(db, &bundle, commit_bytes) {
+            *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+            break;
+        }
+    }
+    w
+}
+
 impl Writer {
+    /// Writes the records of a block, and commits if enough are written.
+    fn write(
+        &mut self,
+        db: &Database,
+        bundle: &Bundle,
+        commit_bytes: usize,
+    ) -> Result<(), StateStoreError> {
+        for (table, staged) in bundle {
+            self.bytes += staged.len();
+            table.insert(self.txn(db)?, staged)?;
+        }
+        if self.bytes >= commit_bytes {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
     /// The open transaction, begun if there is none: `redb` lets only one transaction write at a time, so the one
     /// before is committed first. It is committed without waiting for the disk: the import's last commit is the
     /// durable one.
@@ -110,9 +194,10 @@ pub struct StateBuilder {
     rules: AreaRules,
     start: ReplicationStart,
     id: i64,
-    db: Database,
+    db: Arc<Database>,
     store: PagedStore,
-    writer: Mutex<Writer>,
+    /// The thread that writes the records, started by the first push.
+    writer: OnceLock<io::Result<RecordWriter>>,
     /// The bytes of records after which a commit is made.
     pub(crate) commit_bytes: usize,
     node_ways: Sorter,
@@ -145,15 +230,12 @@ impl StateBuilder {
             rules: AreaRules::default(),
             start,
             id: random_id(),
-            writer: Mutex::new(Writer {
-                txn: None,
-                bytes: 0,
-            }),
+            writer: OnceLock::new(),
             commit_bytes: COMMIT_BYTES,
-            db,
+            db: Arc::new(db),
             store: PagedStore::open(dir.join(NODES_FILE))?,
-            node_ways: Sorter::new(dir)?,
-            member_relations: Sorter::new(dir)?,
+            node_ways: Sorter::new(dir, NODE_RANGE_SHIFT),
+            member_relations: Sorter::new(dir, MEMBER_RANGE_SHIFT),
             nodes: 0,
             counts: [const { AtomicU64::new(0) }; 3],
         })
@@ -237,15 +319,12 @@ impl StateBuilder {
                 (table, Blocks::<Records>::stage(&records))
             },
         );
-        let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        for (table, staged) in &staged {
-            w.bytes += staged.len();
-            table.insert(w.txn(&self.db)?, staged)?;
-        }
-        if w.bytes >= self.commit_bytes {
-            w.commit()?;
-        }
-        Ok(())
+        let writer = self
+            .writer
+            .get_or_init(|| RecordWriter::spawn(&self.db, self.commit_bytes))
+            .as_ref()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+        writer.queue.send(staged).map_err(|_| writer.error())
     }
 
     /// Finishes the state: sorts and writes the pair indexes, and commits the files. The state is whole once this
@@ -255,13 +334,27 @@ impl StateBuilder {
     /// If the sort or a file fails.
     pub fn finish(mut self) -> Result<ImportStats, StateStoreError> {
         let t = Instant::now();
-        let mut writer = self
-            .writer
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut writer = match self.writer.into_inner() {
+            Some(Ok(RecordWriter {
+                queue,
+                thread,
+                failed,
+            })) => {
+                drop(queue);
+                let writer = thread
+                    .join()
+                    .map_err(|_| io::Error::other("the thread writing records panicked"))?;
+                if let Some(e) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    return Err(e);
+                }
+                writer
+            }
+            Some(Err(e)) => return Err(e.into()),
+            None => Writer::default(),
+        };
         writer.commit()?;
         info!(secs = t.elapsed().as_secs_f32(), "committed the records");
-        let pairs = NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
+        let pairs = NODE_WAYS.fill(&self.db, self.node_ways.finish(), |_| Ok(()))?;
         info!(
             pairs,
             secs = t.elapsed().as_secs_f32(),
@@ -283,7 +376,7 @@ impl StateBuilder {
             next: IMPORT_REVISION + 1,
             journal: None,
         };
-        let pairs = MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
+        let pairs = MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish(), |txn| {
             meta::write_all(txn, &meta)
         })?;
         info!(

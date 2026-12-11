@@ -1831,6 +1831,10 @@ fn ways_that_come_twice_or_out_of_order_are_an_error_not_lost() {
     )
     .unwrap();
     let odd = push_ways(&builder, dir.path(), "odd.osm.pbf", (1001..1600).step_by(2));
-    let error = odd.unwrap_err().to_string();
+    // The records are written by another thread, so the error comes with a push after it, or at the end
+    let error = match odd {
+        Err(e) => e.to_string(),
+        Ok(()) => builder.finish().unwrap_err().to_string(),
+    };
     assert!(error.contains("came twice or out of order"), "{error}");
 }

@@ -3,7 +3,9 @@
 //!
 //! A block's value lists its (key, ID) pairs in order, delta-coded as varints.
 
-use std::io;
+use std::{io, thread};
+
+use crossbeam_channel::{Receiver, bounded};
 
 use osmflow::varint;
 use redb::{Database, Durability, WriteTransaction};
@@ -61,6 +63,9 @@ impl Codec for Pairs {
 /// Pairs written in one commit while filling an index, at least.
 const CHUNK: usize = 1 << 22;
 
+/// A part of the pairs, whose blocks are encoded, and the number of pairs.
+type Encoded = (usize, Vec<(u64, Vec<u8>)>);
+
 /// A pair index: a `redb` table of the (key, ID) pairs, in blocks of 256 keys. The state has one for the ways through
 /// each node and one for the relations with each member. The index does not decide what its keys and IDs are, or keep the table's other entries: callers do, in
 /// their own transaction.
@@ -108,59 +113,76 @@ impl PairIndex {
         })
     }
 
-    /// Fills the index of a new `redb` file from `pairs`, sorted and without duplicates; returns their number. They are
-    /// written in chunks, each committed without waiting for the disk, and `last` runs in the last commit, which is
-    /// durable: what it writes, such as an identity, tells that the index is whole.
+    /// Fills the index of a new `redb` file from `parts`, which are sorted, without duplicates, in key order, and
+    /// of whole blocks; returns the number of pairs. A thread encodes the blocks of a part while this one writes
+    /// those of the part before, and commits after about [`CHUNK`] pairs, without waiting for the disk. `last` runs
+    /// in the last commit, which is durable: what it writes, such as an identity, tells that the index is whole.
     ///
     /// # Errors
-    /// If reading a pair or writing the index fails.
+    /// If reading a part or writing the index fails.
     pub(crate) fn fill(
         &self,
         db: &Database,
-        pairs: impl Iterator<Item = io::Result<Pair>>,
+        parts: impl Iterator<Item = io::Result<Vec<Pair>>> + Send,
         last: impl FnOnce(&WriteTransaction) -> Result<(), StateStoreError>,
     ) -> Result<u64, StateStoreError> {
-        let mut chunk: Vec<Pair> = Vec::with_capacity(CHUNK);
-        let mut count = 0;
-        for pair in pairs {
-            let pair = pair?;
-            if chunk.len() >= CHUNK && chunk.last().is_some_and(|l| l.0 / BLOCK != pair.0 / BLOCK) {
-                self.commit(db, &chunk, |_| Ok(()), Durability::None)?;
-                chunk.clear();
-            }
-            chunk.push(pair);
-            count += 1;
-        }
-        self.commit(db, &chunk, last, Durability::Immediate)?;
-        Ok(count)
+        // Not more than one part encoded and waiting
+        let (tx, rx) = bounded::<Result<Encoded, StateStoreError>>(1);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for part in parts {
+                    let encoded = part
+                        .map(|p| (p.len(), Blocks::<Pairs>::encode_all(&p)))
+                        .map_err(StateStoreError::from);
+                    let failed = encoded.is_err();
+                    // Stops when the writing has failed, or on an error
+                    if tx.send(encoded).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            let result = self.write_parts(db, &rx, last);
+            // The thread, if it waits to hand over a part, is let go
+            drop(rx);
+            result
+        })
     }
 
-    fn commit(
+    /// Writes the parts that `parts` gives, and `last`, in the last commit.
+    fn write_parts(
         &self,
         db: &Database,
-        pairs: &[Pair],
-        extra: impl FnOnce(&WriteTransaction) -> Result<(), StateStoreError>,
-        durability: Durability,
-    ) -> Result<(), StateStoreError> {
-        let mut txn = db.begin_write()?;
-        txn.set_durability(durability)?;
-        self.write(&txn, pairs)?;
-        extra(&txn)?;
+        parts: &Receiver<Result<Encoded, StateStoreError>>,
+        last: impl FnOnce(&WriteTransaction) -> Result<(), StateStoreError>,
+    ) -> Result<u64, StateStoreError> {
+        let mut txn = None;
+        let (mut count, mut uncommitted) = (0, 0);
+        for part in parts {
+            let (pairs, blocks) = part?;
+            let open = match txn.take() {
+                Some(t) => txn.insert(t),
+                None => {
+                    let mut t = db.begin_write()?;
+                    t.set_durability(Durability::None)?;
+                    txn.insert(t)
+                }
+            };
+            self.0.insert_encoded(open, &blocks)?;
+            count += pairs as u64;
+            uncommitted += pairs;
+            if uncommitted >= CHUNK && let Some(t) = txn.take() {
+                t.commit()?;
+                uncommitted = 0;
+            }
+        }
+        let mut txn = match txn {
+            Some(t) => t,
+            None => db.begin_write()?,
+        };
+        txn.set_durability(Durability::Immediate)?;
+        last(&txn)?;
         txn.commit()?;
-        Ok(())
-    }
-
-    /// Adds `pairs`, which are sorted, without duplicates, and fill whole blocks that the table does not have yet: the
-    /// blocks are encoded on all threads.
-    ///
-    /// # Errors
-    /// If `redb` fails to write.
-    pub(crate) fn write(
-        &self,
-        txn: &WriteTransaction,
-        pairs: &[Pair],
-    ) -> Result<(), StateStoreError> {
-        self.0.write(txn, pairs)
+        Ok(count)
     }
 }
 
