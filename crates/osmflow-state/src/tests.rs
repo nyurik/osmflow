@@ -1838,3 +1838,41 @@ fn ways_that_come_twice_or_out_of_order_are_an_error_not_lost() {
     };
     assert!(error.contains("came twice or out of order"), "{error}");
 }
+
+#[test]
+fn the_failure_of_the_record_writer_is_kept_and_finish_commits_nothing() {
+    let dir = TempDir::new().unwrap();
+    let builder = builder_with_nodes(dir.path());
+    push_ways(
+        &builder,
+        dir.path(),
+        "even.osm.pbf",
+        (1000..1600).step_by(2),
+    )
+    .unwrap();
+    // Whether this push, or only the finish, hears of it
+    let pushed = push_ways(&builder, dir.path(), "odd.osm.pbf", (1001..1600).step_by(2));
+    // A push after the failure is an error too, once the writer has seen it
+    let again = (0..200).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        push_ways(&builder, dir.path(), "odd.osm.pbf", (1001..1600).step_by(2)).err()
+    });
+    assert!(again.is_some() || pushed.is_err());
+    let error = builder.finish().unwrap_err().to_string();
+    assert!(error.contains("came twice or out of order"), "{error}");
+    assert!(State::open(state_dir(dir.path())).is_err());
+}
+
+#[test]
+fn a_builder_dropped_in_the_middle_lets_go_of_its_files() {
+    let dir = TempDir::new().unwrap();
+    let builder = builder_with_nodes(dir.path());
+    push_ways(&builder, dir.path(), "ways.osm.pbf", 1000..1600).unwrap();
+    drop(builder);
+    // The thread that wrote the records is gone, and the state it was filling is not one that opens
+    assert!(State::open(state_dir(dir.path())).is_err());
+    let again = builder_with_nodes(dir.path());
+    push_ways(&again, dir.path(), "ways.osm.pbf", 1000..1600).unwrap();
+    again.finish().unwrap();
+    State::open(state_dir(dir.path())).unwrap();
+}

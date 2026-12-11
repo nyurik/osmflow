@@ -11,11 +11,12 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, Once, PoisonError, RwLock};
 use std::{iter, mem, vec};
 
 use rayon::prelude::*;
 use tempfile::tempfile_in;
+use tracing::warn;
 
 use crate::blocks::BLOCK;
 
@@ -31,6 +32,56 @@ const PART: usize = 1 << 24;
 const WIDTH: usize = 12;
 /// The most bits a range's width can have, so that a record's place in its range fits 32 bits.
 const MAX_SHIFT: u32 = 32;
+
+/// The environment variable that replaces the limits of memory.
+const LIMITS_VAR: &str = "OSMFLOW_STATE_SORT_LIMITS";
+
+/// Says once that the variable is in effect.
+static IN_EFFECT: Once = Once::new();
+
+/// The limits `value` of the variable sets: `<stage>,<budget>,<part>`, exactly three, each a whole number that is not
+/// zero, as bytes for the first two, with an optional suffix `K`, `M` or `G` for 1024 times as many, 1024 squared or
+/// 1024 cubed, and as records for the third, which is at least 256, a block of keys.
+fn limits_from(value: &str) -> io::Result<[usize; 3]> {
+    let invalid = |why: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{LIMITS_VAR}={value:?}: {why}"),
+        )
+    };
+    let fields: Vec<&str> = value.split(',').map(str::trim).collect();
+    let [stage, budget, part] = fields.as_slice() else {
+        return Err(invalid(format!(
+            "expected <stage bytes>,<budget bytes>,<part records>, got {} field(s)",
+            fields.len()
+        )));
+    };
+    let number = |field: &str| -> io::Result<usize> {
+        let (digits, scale) = match field.char_indices().last() {
+            Some((i, 'K' | 'k')) => (&field[..i], 1 << 10),
+            Some((i, 'M' | 'm')) => (&field[..i], 1 << 20),
+            Some((i, 'G' | 'g')) => (&field[..i], 1 << 30),
+            _ => (field, 1),
+        };
+        let n: usize = digits.parse().map_err(|_| {
+            invalid(format!(
+                "{field:?} is not a whole number, with an optional K, M or G"
+            ))
+        })?;
+        match n.checked_mul(scale) {
+            Some(n) if n > 0 => Ok(n),
+            Some(_) => Err(invalid(format!("{field:?} is zero"))),
+            None => Err(invalid(format!("{field:?} is too large"))),
+        }
+    };
+    let part = number(part)?;
+    if u64::try_from(part).is_ok_and(|p| p < BLOCK) {
+        return Err(invalid(format!(
+            "a part of {part} records is below a block of {BLOCK} keys"
+        )));
+    }
+    Ok([number(stage)?, number(budget)?, part])
+}
 
 /// A record to sort, by its first number, then its second: a (node, way) pair of the reverse index, or a member and a
 /// relation that has it.
@@ -71,27 +122,45 @@ pub(crate) struct Sorter {
     dir: PathBuf,
     ranges: RwLock<BTreeMap<u64, Arc<Mutex<Range>>>>,
     spill: Mutex<Spill>,
-    /// Bytes in memory across all ranges.
+    /// Bytes of memory the ranges' vectors take, across all ranges.
     staged: AtomicUsize,
 }
 
 impl Sorter {
-    /// A sorter whose ranges are `1 << shift` keys wide, at most 32 bits, and whose file is an unnamed temporary file
-    /// in `dir`.
+    /// A sorter whose ranges are `1 << shift` keys wide, from 8 to 32 bits, and whose file is an unnamed temporary
+    /// file in `dir`.
     ///
-    /// The environment variable `OSMFLOW_STATE_SORT_LIMITS`, `<stage bytes>,<budget bytes>,<part records>`, replaces the
-    /// limits of memory, so that a small file can be made to go through the temporary file and the parts a planet does:
-    /// for tests and measurements.
-    pub(crate) fn new(dir: &Path, shift: u32) -> Self {
-        let limits = env::var("OSMFLOW_STATE_SORT_LIMITS").ok().and_then(|v| {
-            let mut n = v.split(',').map(|n| n.trim().parse::<usize>().ok());
-            Some([n.next()??, n.next()??, n.next()??])
-        });
-        Self::with_limits(dir, shift, limits.unwrap_or([STAGE, BUDGET, PART]))
+    /// The environment variable `OSMFLOW_STATE_SORT_LIMITS` replaces the limits of memory, so that a small file can be
+    /// made to go through the temporary file and the parts a planet does, for tests and measurements; see
+    /// [`limits_from`].
+    ///
+    /// # Errors
+    /// If the variable is set to something that is not valid.
+    pub(crate) fn new(dir: &Path, shift: u32) -> io::Result<Self> {
+        let limits = match env::var(LIMITS_VAR) {
+            Ok(value) => {
+                let limits = limits_from(&value)?;
+                IN_EFFECT
+                    .call_once(|| warn!(value, "{LIMITS_VAR} is set: the sort uses these limits"));
+                limits
+            }
+            Err(env::VarError::NotPresent) => [STAGE, BUDGET, PART],
+            Err(e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{LIMITS_VAR}: {e}"),
+                ));
+            }
+        };
+        Ok(Self::with_limits(dir, shift, limits))
     }
 
-    fn with_limits(dir: &Path, shift: u32, [stage, budget, part]: [usize; 3]) -> Self {
-        assert!(shift <= MAX_SHIFT, "a range of 2^{shift} keys is too wide");
+    pub(crate) fn with_limits(dir: &Path, shift: u32, [stage, budget, part]: [usize; 3]) -> Self {
+        assert!(
+            (BLOCK.trailing_zeros()..=MAX_SHIFT).contains(&shift),
+            "a range of 2^{shift} keys is not a whole number of blocks, or is too wide"
+        );
+        assert!(part >= 1, "a part of no records");
         Self {
             shift,
             stage,
@@ -132,12 +201,15 @@ impl Sorter {
         let range = self.range(index);
         let full = {
             let mut r = range.lock().unwrap_or_else(PoisonError::into_inner);
+            // What the memory takes is its capacity, which a vector grows by doubling
+            let before = r.tail.capacity();
             r.tail.extend_from_slice(records);
-            let staged = self.staged.fetch_add(records.len(), Ordering::Relaxed) + records.len();
+            let grown = r.tail.capacity() - before;
+            let staged = self.staged.fetch_add(grown, Ordering::Relaxed) + grown;
             (r.tail.len() >= self.stage || staged > self.budget).then(|| mem::take(&mut r.tail))
         };
         let Some(full) = full else { return Ok(()) };
-        self.staged.fetch_sub(full.len(), Ordering::Relaxed);
+        self.staged.fetch_sub(full.capacity(), Ordering::Relaxed);
         let at = self.append(&full)?;
         range
             .lock()
@@ -248,6 +320,7 @@ impl Sorted {
     /// The records of `current` in the keys `from` to `to`, counted from the range's start, sorted.
     fn read(&self, current: &Current, from: u64, to: u64) -> io::Result<Vec<Record>> {
         let base = current.index << self.shift;
+        let width = 1_u64 << self.shift;
         let decode = |bytes: &[u8], out: &mut Vec<Record>| {
             for r in bytes.as_chunks::<WIDTH>().0 {
                 let place = u64::from(u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
@@ -266,7 +339,10 @@ impl Sorted {
                 if let Some(file) = &self.file {
                     read_exact_at(file, &mut bytes, at)?;
                 }
-                let mut out = Vec::with_capacity(len / WIDTH);
+                // The part's share of the piece, by its share of the range's keys, and some more
+                let share =
+                    u64::try_from(len / WIDTH).unwrap_or(0) * (to - from).min(width) / width;
+                let mut out = Vec::with_capacity(usize::try_from(share + share / 8).unwrap_or(0));
                 decode(&bytes, &mut out);
                 Ok(out)
             })
@@ -342,6 +418,63 @@ mod tests {
         (parts.concat(), parts.len())
     }
 
+    /// A sorter with the limits a planet has, whatever the environment of the test process.
+    fn sorter_with_defaults(dir: &Path, shift: u32) -> Sorter {
+        Sorter::with_limits(dir, shift, [STAGE, BUDGET, PART])
+    }
+
+    #[test]
+    fn limits_are_three_whole_numbers_with_suffixes() {
+        assert_eq!(limits_from("4096,1M, 300").unwrap(), [4096, 1 << 20, 300]);
+        assert_eq!(
+            limits_from("1k,2K,1G").unwrap(),
+            [1 << 10, 2 << 10, 1 << 30]
+        );
+        for bad in [
+            "",
+            "1,2",
+            "1,2,3,4",
+            "a,2,300",
+            "1,2,",
+            "0,1,300",
+            "1,0,300",
+            "1,2,0",
+            "1,2,255",
+            "1,2,-5",
+            "1,2,1.5",
+            "1,2,K",
+            "99999999999999999999,2,300",
+            "1,2,99999999999G",
+        ] {
+            let e = limits_from(bad).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad}");
+            assert!(e.to_string().contains(LIMITS_VAR), "{e}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not a whole number of blocks")]
+    fn a_range_narrower_than_a_block_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        Sorter::with_limits(dir.path(), 7, [1, 1, 1000]);
+    }
+
+    #[test]
+    fn staging_counts_the_capacity_of_what_it_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let sorter = sorter_with_defaults(dir.path(), 8);
+        sorter.extend((0..1000_u64).map(|i| (i, i))).unwrap();
+        let kept: usize = sorter
+            .ranges
+            .read()
+            .unwrap()
+            .values()
+            .map(|r| r.lock().unwrap().tail.capacity())
+            .sum();
+        assert!(kept >= 1000 * WIDTH);
+        assert_eq!(sorter.staged.load(Ordering::Relaxed), kept);
+    }
+
     fn sorted_unique(mut records: Vec<Record>) -> Vec<Record> {
         records.sort_unstable();
         records.dedup();
@@ -351,7 +484,7 @@ mod tests {
     #[test]
     fn nothing_added_gives_no_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), 8);
+        let sorter = sorter_with_defaults(dir.path(), 8);
         sorter.extend([]).unwrap();
         assert_eq!(collect(sorter.finish()), (vec![], 0));
     }
@@ -359,7 +492,7 @@ mod tests {
     #[test]
     fn a_few_records_stay_in_memory() {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), 8);
+        let sorter = sorter_with_defaults(dir.path(), 8);
         sorter.extend([(300, 2), (5, 9), (5, 9), (5, 1)]).unwrap();
         let out = sorter.finish();
         assert!(out.file.is_none());
@@ -370,7 +503,7 @@ mod tests {
     #[test]
     fn one_range_is_one_part() {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), 32);
+        let sorter = sorter_with_defaults(dir.path(), 32);
         let records: Vec<Record> = (0..1000_u64).rev().map(|i| (i * 3, i % 7)).collect();
         sorter.extend(records.iter().copied()).unwrap();
         let (got, parts) = collect(sorter.finish());
@@ -381,7 +514,7 @@ mod tests {
     #[test]
     fn keys_at_the_edges_of_ranges_go_to_the_range_they_are_in() {
         let dir = tempfile::tempdir().unwrap();
-        let sorter = Sorter::new(dir.path(), 8);
+        let sorter = sorter_with_defaults(dir.path(), 8);
         // Ranges of 256 keys: 255 is the last of the first, 256 the first of the next, and far ones
         let records = [
             (511, 1),
@@ -434,7 +567,7 @@ mod tests {
     fn threads_adding_in_chunks_with_pieces_on_disk_sort_with_duplicates_removed() {
         let dir = tempfile::tempdir().unwrap();
         // Tiny pieces and a tiny budget, so records go through the file in many pieces
-        let sorter = Sorter::with_limits(dir.path(), 6, [120, 600, PART]);
+        let sorter = Sorter::with_limits(dir.path(), 8, [120, 600, PART]);
         let records: Vec<Record> = (0..1000_u64).map(|i| (i * 7919 % 1000, i % 3)).collect();
         (0..8).into_par_iter().for_each(|_| {
             for chunk in records.chunks(7) {

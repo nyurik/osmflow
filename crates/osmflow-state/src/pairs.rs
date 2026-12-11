@@ -63,8 +63,15 @@ impl Codec for Pairs {
 /// Pairs written in one commit while filling an index, at least.
 const CHUNK: usize = 1 << 22;
 
-/// A part of the pairs, whose blocks are encoded, and the number of pairs.
-type Encoded = (usize, Vec<(u64, Vec<u8>)>);
+/// What the thread that encodes the parts of the pairs tells the one that writes them.
+enum Message {
+    /// The number of pairs of a part, and its encoded blocks.
+    Part(usize, Vec<(u64, Vec<u8>)>),
+    /// Every part has been given.
+    Done,
+    /// Reading a part failed.
+    Failed(StateStoreError),
+}
 
 /// A pair index: a `redb` table of the (key, ID) pairs, in blocks of 256 keys. The state has one for the ways through
 /// each node and one for the relations with each member. The index does not decide what its keys and IDs are, or keep the table's other entries: callers do, in
@@ -116,10 +123,12 @@ impl PairIndex {
     /// Fills the index of a new `redb` file from `parts`, which are sorted, without duplicates, in key order, and
     /// of whole blocks; returns the number of pairs. A thread encodes the blocks of a part while this one writes
     /// those of the part before, and commits after about [`CHUNK`] pairs, without waiting for the disk. `last` runs
-    /// in the last commit, which is durable: what it writes, such as an identity, tells that the index is whole.
+    /// in the last commit, which is durable: what it writes, such as an identity, tells that the index is whole, so
+    /// it runs only once the thread has said that it gave every part: a thread that stops, or panics, without it
+    /// leaves an error, and nothing that tells the index whole.
     ///
     /// # Errors
-    /// If reading a part or writing the index fails.
+    /// If reading a part or writing the index fails, or the thread encoding the parts stops early.
     pub(crate) fn fill(
         &self,
         db: &Database,
@@ -127,19 +136,22 @@ impl PairIndex {
         last: impl FnOnce(&WriteTransaction) -> Result<(), StateStoreError>,
     ) -> Result<u64, StateStoreError> {
         // Not more than one part encoded and waiting
-        let (tx, rx) = bounded::<Result<Encoded, StateStoreError>>(1);
+        let (tx, rx) = bounded::<Message>(1);
         thread::scope(|scope| {
             scope.spawn(move || {
                 for part in parts {
-                    let encoded = part
-                        .map(|p| (p.len(), Blocks::<Pairs>::encode_all(&p)))
-                        .map_err(StateStoreError::from);
-                    let failed = encoded.is_err();
+                    let message = match part {
+                        Ok(p) => Message::Part(p.len(), Blocks::<Pairs>::encode_all(&p)),
+                        Err(e) => Message::Failed(e.into()),
+                    };
+                    let failed = matches!(message, Message::Failed(_));
                     // Stops when the writing has failed, or on an error
-                    if tx.send(encoded).is_err() || failed {
-                        break;
+                    if tx.send(message).is_err() || failed {
+                        return;
                     }
                 }
+                // Without this, the receiver would only see that the thread is gone
+                tx.send(Message::Done).ok();
             });
             let result = self.write_parts(db, &rx, last);
             // The thread, if it waits to hand over a part, is let go
@@ -152,13 +164,20 @@ impl PairIndex {
     fn write_parts(
         &self,
         db: &Database,
-        parts: &Receiver<Result<Encoded, StateStoreError>>,
+        parts: &Receiver<Message>,
         last: impl FnOnce(&WriteTransaction) -> Result<(), StateStoreError>,
     ) -> Result<u64, StateStoreError> {
         let mut txn = None;
         let (mut count, mut uncommitted) = (0, 0);
-        for part in parts {
-            let (pairs, blocks) = part?;
+        loop {
+            let (pairs, blocks) = match parts.recv() {
+                Ok(Message::Part(pairs, blocks)) => (pairs, blocks),
+                Ok(Message::Done) => break,
+                Ok(Message::Failed(e)) => return Err(e),
+                Err(_) => {
+                    return Err(io::Error::other("the thread encoding the pairs stopped").into());
+                }
+            };
             let open = if let Some(t) = txn.take() {
                 txn.insert(t)
             } else {
@@ -189,7 +208,11 @@ impl PairIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
+
+    const NODE_WAYS_TEST: PairIndex = PairIndex::new("test_pairs");
 
     #[test]
     fn blocks_round_trip() {
@@ -197,5 +220,92 @@ mod tests {
         assert_eq!(Pairs::decode(2, &Pairs::encode(&pairs)).unwrap(), pairs);
         assert_eq!(Pairs::decode(2, &[0x80]), None);
         assert_eq!(Pairs::decode(2, &[1, 9]), None, "more ids than bytes");
+    }
+
+    use std::panic::{self, AssertUnwindSafe};
+
+    use redb::ReadableDatabase as _;
+
+    use crate::sort::Sorter;
+
+    fn database(dir: &tempfile::TempDir) -> Database {
+        Database::create(dir.path().join("test.redb")).unwrap()
+    }
+
+    #[test]
+    fn a_part_that_fails_to_read_is_an_error_and_nothing_tells_the_index_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(&dir);
+        let mut ran = false;
+        let parts = vec![
+            Ok(vec![(1, 1)]),
+            Err(io::Error::other("no part")),
+            Ok(vec![(512, 1)]),
+        ];
+        let error = NODE_WAYS_TEST
+            .fill(&db, parts.into_iter(), |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("no part"), "{error}");
+        assert!(!ran);
+    }
+
+    #[test]
+    fn a_thread_that_panics_leaves_an_error_and_not_a_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(&dir);
+        let mut ran = false;
+        let mut sent = false;
+        // The iterator runs in the encoding thread
+        let parts = iter::from_fn(|| {
+            assert!(!sent, "the encoder fails");
+            sent = true;
+            Some(Ok(vec![(1, 1)]))
+        });
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+            NODE_WAYS_TEST.fill(&db, parts, |_| {
+                ran = true;
+                Ok(())
+            })
+        }));
+        // The scope re-raises the panic, and `last` never ran
+        assert!(outcome.is_err() || outcome.is_ok_and(|r| r.is_err()));
+        assert!(!ran, "an index that is not whole was told whole");
+    }
+
+    #[test]
+    fn more_than_a_chunk_is_written_in_several_commits_and_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(&dir);
+        // Two ranges of 2^21 keys, the first in 8 parts, and more pairs than a commit has
+        let sorter = Sorter::with_limits(dir.path(), 21, [1 << 16, 1 << 24, 1 << 19]);
+        let keys = 2_250_000_u64;
+        assert!(keys * 2 > CHUNK as u64);
+        for chunk in (0..keys).collect::<Vec<_>>().chunks(100_000) {
+            sorter
+                .extend(chunk.iter().flat_map(|&k| [(k, 1), (k, 2), (k, 2)]))
+                .unwrap();
+        }
+        let mut ran = false;
+        let count = NODE_WAYS_TEST
+            .fill(&db, sorter.finish(), |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, keys * 2);
+        assert!(ran);
+        let read = db.begin_read().unwrap();
+        let pairs = NODE_WAYS_TEST
+            .lookup(&read, [0, 2_097_151, 2_097_152, keys - 1])
+            .unwrap();
+        assert_eq!(
+            pairs,
+            [0, 2_097_151, 2_097_152, keys - 1]
+                .map(|k| [(k, 1), (k, 2)])
+                .concat()
+        );
     }
 }

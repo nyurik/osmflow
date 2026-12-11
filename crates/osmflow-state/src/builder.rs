@@ -1,7 +1,7 @@
 //! Filling a new state from a PBF file.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -87,53 +87,117 @@ struct Writer {
 /// The staged records of a block's nodes, ways and relations, with the tables they go into.
 type Bundle = [(&'static Blocks<Records>, Staged<Records>); 3];
 
+/// What stopped the thread that writes records: the error, until the first caller takes it, and what it said, which
+/// every caller after that gets.
+struct Failure {
+    message: String,
+    error: Option<StateStoreError>,
+}
+
 /// The thread that writes the records of pushed blocks into `state.redb`, so that the threads that push do not wait
 /// for the writes and the commits.
+///
+/// Dropping it stops the thread, which drops what it has not committed, and waits for it, so that the files are not
+/// in use afterwards.
 struct RecordWriter {
-    queue: Sender<Bundle>,
-    thread: JoinHandle<Writer>,
-    /// What stopped the thread, if it did.
-    failed: Arc<Mutex<Option<StateStoreError>>>,
+    queue: Option<Sender<Bundle>>,
+    thread: Option<JoinHandle<Writer>>,
+    /// Set to make the thread stop without writing what is queued.
+    cancel: Arc<AtomicBool>,
+    /// What stopped the thread, if it did. The first failure is kept: every later one reports it.
+    failed: Arc<Mutex<Option<Failure>>>,
 }
 
 impl RecordWriter {
     fn spawn(db: &Arc<Database>, commit_bytes: usize) -> io::Result<Self> {
         let (queue, bundles) = bounded(WRITE_QUEUE);
         let failed = Arc::new(Mutex::new(None));
-        let (db, slot) = (Arc::clone(db), Arc::clone(&failed));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (db, slot, stop) = (Arc::clone(db), Arc::clone(&failed), Arc::clone(&cancel));
         let thread = thread::Builder::new()
             .name("osmflow-records".to_owned())
-            .spawn(move || write_records(&db, &bundles, commit_bytes, &slot))?;
+            .spawn(move || write_records(&db, &bundles, commit_bytes, &stop, &slot))?;
         Ok(Self {
-            queue,
-            thread,
+            queue: Some(queue),
+            thread: Some(thread),
+            cancel,
             failed,
         })
     }
 
-    /// The error that stopped the thread.
+    /// Queues `bundle` to be written; an error if the thread has stopped.
+    fn send(&self, bundle: Bundle) -> Result<(), StateStoreError> {
+        match &self.queue {
+            Some(queue) => queue.send(bundle).map_err(|_| self.error()),
+            None => Err(self.error()),
+        }
+    }
+
+    /// The failure that stopped the thread: the error itself for the first caller, and what it said for the others.
     fn error(&self) -> StateStoreError {
-        let failed = self
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        match failed.as_mut() {
+            Some(f) => f.error.take().unwrap_or_else(|| {
+                io::Error::other(format!("writing the records failed: {}", f.message)).into()
+            }),
+            None => io::Error::other("the thread writing records stopped").into(),
+        }
+    }
+
+    /// Waits for the thread to write what is queued and returns its writer, whose last transaction is not
+    /// committed.
+    ///
+    /// # Errors
+    /// If the thread failed or panicked, whenever it did.
+    fn finish(mut self) -> Result<Writer, StateStoreError> {
+        drop(self.queue.take());
+        let writer = self
+            .thread
+            .take()
+            .map(JoinHandle::join)
+            .transpose()
+            .map_err(|_| io::Error::other("the thread writing records panicked"))?;
+        if self
             .failed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        failed.unwrap_or_else(|| io::Error::other("the thread writing records stopped").into())
+            .is_some()
+        {
+            return Err(self.error());
+        }
+        Ok(writer.unwrap_or_default())
     }
 }
 
-/// Writes the bundles it receives, in the order it gets them, until the queue is closed or a write fails; returns the
-/// writer, whose last transaction is not committed.
+impl Drop for RecordWriter {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        drop(self.queue.take());
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+/// Writes the bundles it receives, in the order it gets them, until the queue is closed, `cancel` is set, or a write
+/// fails; returns the writer, whose last transaction is not committed.
 fn write_records(
     db: &Database,
     bundles: &Receiver<Bundle>,
     commit_bytes: usize,
-    failed: &Mutex<Option<StateStoreError>>,
+    cancel: &AtomicBool,
+    failed: &Mutex<Option<Failure>>,
 ) -> Writer {
     let mut w = Writer::default();
     for bundle in bundles {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if let Err(e) = w.write(db, &bundle, commit_bytes) {
-            *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+            *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Failure {
+                message: e.to_string(),
+                error: Some(e),
+            });
             break;
         }
     }
@@ -234,8 +298,8 @@ impl StateBuilder {
             commit_bytes: COMMIT_BYTES,
             db: Arc::new(db),
             store: PagedStore::open(dir.join(NODES_FILE))?,
-            node_ways: Sorter::new(dir, NODE_RANGE_SHIFT),
-            member_relations: Sorter::new(dir, MEMBER_RANGE_SHIFT),
+            node_ways: Sorter::new(dir, NODE_RANGE_SHIFT)?,
+            member_relations: Sorter::new(dir, MEMBER_RANGE_SHIFT)?,
             nodes: 0,
             counts: [const { AtomicU64::new(0) }; 3],
         })
@@ -274,8 +338,13 @@ impl StateBuilder {
     /// Adds the ways, relations and, if the state keeps tags, the tagged nodes of `block`. Blocks may come in any
     /// order and from any threads. Objects with negative IDs, which only editors' files have, are left out.
     ///
+    /// An `Ok` does not mean that the records are written to `state.redb`: another thread writes them, a moment
+    /// later. Its failure, such as a block's IDs that came twice or out of order, is the error of a later push, or of
+    /// [`finish`](Self::finish), and may be about another block than the one pushed, or one pushed from another
+    /// thread. Once the writing has failed, every push and `finish` is an error, the first of them with the cause.
+    ///
     /// # Errors
-    /// If `state.redb` or the sort's temporary files cannot be written.
+    /// If `state.redb` or the sort's temporary files cannot be written, now or for an earlier block.
     pub fn push(&self, block: &Block) -> Result<(), StateStoreError> {
         let tags = self.tags;
         let rules = &self.rules;
@@ -324,31 +393,19 @@ impl StateBuilder {
             .get_or_init(|| RecordWriter::spawn(&self.db, self.commit_bytes))
             .as_ref()
             .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
-        writer.queue.send(staged).map_err(|_| writer.error())
+        writer.send(staged)
     }
 
-    /// Finishes the state: sorts and writes the pair indexes, and commits the files. The state is whole once this
-    /// returns; before that, opening the directory is an error.
+    /// Finishes the state: waits for the records of the pushed blocks to be written, sorts and writes the pair indexes,
+    /// and commits the files. The state is whole once this returns; before that, opening the directory is an error.
     ///
     /// # Errors
-    /// If the sort or a file fails.
+    /// If the writing of the records of any pushed block failed, which it reports even if a push did, and then
+    /// commits nothing; or if the sort or a file fails.
     pub fn finish(mut self) -> Result<ImportStats, StateStoreError> {
         let t = Instant::now();
         let mut writer = match self.writer.into_inner() {
-            Some(Ok(RecordWriter {
-                queue,
-                thread,
-                failed,
-            })) => {
-                drop(queue);
-                let writer = thread
-                    .join()
-                    .map_err(|_| io::Error::other("the thread writing records panicked"))?;
-                if let Some(e) = failed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                    return Err(e);
-                }
-                writer
-            }
+            Some(Ok(records)) => records.finish()?,
             Some(Err(e)) => return Err(e.into()),
             None => Writer::default(),
         };
