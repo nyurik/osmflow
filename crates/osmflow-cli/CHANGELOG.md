@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.18.0...osmflow-cli-v0.18.1) - 2026-12-12
+
+### Other
+
+- *(state)* partition pairs by key range and write records from their own thread ([#86](https://github.com/nyurik/osmflow/pull/86))
+
 ## [0.18.0](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.17.0...osmflow-cli-v0.18.0) - 2026-12-11
 
 ### Added

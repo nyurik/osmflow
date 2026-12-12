@@ -1,6 +1,6 @@
 [package]
 name = "osmflow-state"
-version = "0.2.0"
+version = "0.2.1"
 description = "A complete current copy of OpenStreetMap's topology in local files, filled from a PBF file and kept current from replication diffs"
 authors.workspace = true
 # The crate's own directory, ending in `/`: Dependabot then shows this crate's CHANGELOG.md in its PRs
