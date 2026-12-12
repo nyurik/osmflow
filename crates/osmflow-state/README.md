@@ -198,6 +198,17 @@ A state made by `osmflow state import` is kept current through the library: a pr
 runs `update` or `follow` with a sink, which can be as small as the one above. The command imports and shows the state
 (`osmflow state status`) but applies no diffs, since nothing is kept current by it but a sink.
 
+### Testing and measuring an import
+
+An import partitions the pairs of ways through nodes, and of relations with members, by the range of keys they are in,
+gathers each range in memory, up to 1 MiB, or 1 GiB for all, and then in one temporary file in the state's directory,
+12 bytes for each pair; a range is sorted in memory, at most 16 Mi pairs at a time, when the index is written. The
+environment variable `OSMFLOW_STATE_SORT_LIMITS=<stage>,<budget>,<part>` replaces those three limits, in bytes and
+records, with an optional `K`, `M` or `G` on a number (`64K,16M,100000`): a small file then goes through the temporary
+file and the parts a planet does. All three are required, none may be zero, and a part is at least 256 records; anything
+else fails the import. It logs a warning when it is in effect, and is meant for tests and measurements only.
+`RUST_LOG=info` shows the time of each phase of an import.
+
 ## Features
 
 * `signals`: `Stop::on_signals`, which asks an update to stop on Ctrl+C, SIGTERM and SIGHUP.

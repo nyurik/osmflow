@@ -430,21 +430,26 @@ impl<C: Codec> Blocks<C> {
         Ok(())
     }
 
-    /// Writes `items`, which are sorted and fill whole blocks, encoding the blocks on all threads.
-    pub(crate) fn write(
-        &self,
-        txn: &WriteTransaction,
-        items: &[C::Item],
-    ) -> Result<(), StateStoreError>
+    /// Encodes `items`, which are sorted and fill whole blocks, on all threads, without a transaction;
+    /// [`insert_encoded`](Self::insert_encoded) writes them.
+    pub(crate) fn encode_all(items: &[C::Item]) -> Vec<(u64, Vec<u8>)>
     where
         C::Item: Sync,
     {
-        let blocks: Vec<(u64, Vec<u8>)> = by_block::<C>(items)
+        by_block::<C>(items)
             .into_par_iter()
             .map(|items| encode_block::<C>(items))
-            .collect();
+            .collect()
+    }
+
+    /// Writes blocks from [`encode_all`](Self::encode_all), over what the table has for them.
+    pub(crate) fn insert_encoded(
+        &self,
+        txn: &WriteTransaction,
+        blocks: &[(u64, Vec<u8>)],
+    ) -> Result<(), StateStoreError> {
         let mut table = txn.open_table(table(self.name))?;
-        for (block, value) in &blocks {
+        for (block, value) in blocks {
             table.insert(block, value.as_slice())?;
         }
         Ok(())

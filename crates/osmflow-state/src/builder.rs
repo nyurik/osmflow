@@ -1,10 +1,13 @@
 //! Filling a new state from a PBF file.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use std::{fs, io};
+
+use crossbeam_channel::{Receiver, Sender, bounded};
 
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
@@ -13,7 +16,7 @@ use osmflow::{AreaRules, Block, PbfReader, Select};
 use redb::{Database, Durability, WriteTransaction};
 use tracing::info;
 
-use crate::blocks::Blocks;
+use crate::blocks::{Blocks, Staged};
 use crate::files::{ID_KEY, NODES_FILE, STATE_FILE, ensure_unused, random_id, remove_node_file};
 use crate::meta::{self, Meta, Position};
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
@@ -21,7 +24,7 @@ use crate::records::{
     Record, Records, member_key, meta_of, node_payload, relation_is_area, relation_payload,
     way_payload,
 };
-use crate::sort::Sorter;
+use crate::sort::{Sorter, env_limits};
 use crate::update::way_pairs;
 use crate::{ReplicationStart, StateStoreError, replication_start};
 
@@ -29,6 +32,13 @@ use crate::{ReplicationStart, StateStoreError, replication_start};
 const IMPORT_REVISION: u64 = 1;
 /// Bytes of records written in one commit while importing, at least.
 const COMMIT_BYTES: usize = 256 << 20;
+/// Blocks' records waiting for the thread that writes them: when it falls behind, pushing waits.
+const WRITE_QUEUE: usize = 32;
+/// The width of the key ranges that the pairs of ways through nodes are partitioned in, as a power of 2: 16 Mi nodes,
+/// so about a thousand ranges for the planet.
+const NODE_RANGE_SHIFT: u32 = 24;
+/// The same for the relations that have members, whose keys are 4 times their IDs.
+const MEMBER_RANGE_SHIFT: u32 = 26;
 
 /// How to import.
 #[derive(Debug, Clone)]
@@ -68,12 +78,158 @@ pub struct ImportStats {
 }
 
 /// The write transaction of the records, if one is open, and the bytes written in it.
+#[derive(Default)]
 struct Writer {
     txn: Option<WriteTransaction>,
     bytes: usize,
 }
 
+/// The staged records of a block's nodes, ways and relations, with the tables they go into.
+type Bundle = [(&'static Blocks<Records>, Staged<Records>); 3];
+
+/// What stopped the thread that writes records: the error, until the first caller takes it, and what it said, which
+/// every caller after that gets.
+struct Failure {
+    message: String,
+    error: Option<StateStoreError>,
+}
+
+/// The thread that writes the records of pushed blocks into `state.redb`, so that the threads that push do not wait
+/// for the writes and the commits.
+///
+/// Dropping it stops the thread, which drops what it has not committed, and waits for it, so that the files are not
+/// in use afterwards.
+struct RecordWriter {
+    queue: Option<Sender<Bundle>>,
+    thread: Option<JoinHandle<Writer>>,
+    /// Set to make the thread stop without writing what is queued.
+    cancel: Arc<AtomicBool>,
+    /// What stopped the thread, if it did. The first failure is kept: every later one reports it.
+    failed: Arc<Mutex<Option<Failure>>>,
+}
+
+impl RecordWriter {
+    fn spawn(db: &Arc<Database>, commit_bytes: usize) -> io::Result<Self> {
+        let (queue, bundles) = bounded(WRITE_QUEUE);
+        let failed = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (db, slot, stop) = (Arc::clone(db), Arc::clone(&failed), Arc::clone(&cancel));
+        let thread = thread::Builder::new()
+            .name("osmflow-records".to_owned())
+            .spawn(move || write_records(&db, &bundles, commit_bytes, &stop, &slot))?;
+        Ok(Self {
+            queue: Some(queue),
+            thread: Some(thread),
+            cancel,
+            failed,
+        })
+    }
+
+    /// Queues `bundle` to be written; an error if the thread has stopped.
+    fn send(&self, bundle: Bundle) -> Result<(), StateStoreError> {
+        match &self.queue {
+            Some(queue) => queue.send(bundle).map_err(|_| self.error()),
+            None => Err(self.error()),
+        }
+    }
+
+    /// The failure that stopped the thread: the error itself for the first caller, and what it said for the others.
+    fn error(&self) -> StateStoreError {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        match failed.as_mut() {
+            Some(f) => f.error.take().unwrap_or_else(|| {
+                io::Error::other(format!("writing the records failed: {}", f.message)).into()
+            }),
+            None => io::Error::other("the thread writing records stopped").into(),
+        }
+    }
+
+    /// Waits for the thread to write what is queued and returns its writer, whose last transaction is not
+    /// committed.
+    ///
+    /// # Errors
+    /// If the thread failed or panicked, whenever it did.
+    fn finish(mut self) -> Result<Writer, StateStoreError> {
+        drop(self.queue.take());
+        let writer = self
+            .thread
+            .take()
+            .map(JoinHandle::join)
+            .transpose()
+            .map_err(|_| io::Error::other("the thread writing records panicked"))?;
+        if self
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            return Err(self.error());
+        }
+        Ok(writer.unwrap_or_default())
+    }
+}
+
+impl Drop for RecordWriter {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        drop(self.queue.take());
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
+}
+
+/// Writes the bundles it receives, in the order it gets them, until the queue is closed, `cancel` is set, or a write
+/// fails; returns the writer, whose last transaction is not committed.
+fn write_records(
+    db: &Database,
+    bundles: &Receiver<Bundle>,
+    commit_bytes: usize,
+    cancel: &AtomicBool,
+    failed: &Mutex<Option<Failure>>,
+) -> Writer {
+    let mut w = Writer::default();
+    for bundle in bundles {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(e) = w.write(db, &bundle, commit_bytes) {
+            *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Failure {
+                message: e.to_string(),
+                error: Some(e),
+            });
+            break;
+        }
+    }
+    #[cfg(test)]
+    if cancel.load(Ordering::Relaxed) {
+        use std::time::Duration;
+
+        use crate::tests::EXIT_DELAY_MS;
+        // Lets a test see that dropping the builder waits for this thread
+        thread::sleep(Duration::from_millis(EXIT_DELAY_MS.load(Ordering::Relaxed)));
+    }
+    w
+}
+
 impl Writer {
+    /// Writes the records of a block, and commits if enough are written.
+    fn write(
+        &mut self,
+        db: &Database,
+        bundle: &Bundle,
+        commit_bytes: usize,
+    ) -> Result<(), StateStoreError> {
+        for (table, staged) in bundle {
+            self.bytes += staged.len();
+            table.insert(self.txn(db)?, staged)?;
+        }
+        if self.bytes >= commit_bytes {
+            self.commit()?;
+        }
+        Ok(())
+    }
+
     /// The open transaction, begun if there is none: `redb` lets only one transaction write at a time, so the one
     /// before is committed first. It is committed without waiting for the disk: the import's last commit is the
     /// durable one.
@@ -110,9 +266,10 @@ pub struct StateBuilder {
     rules: AreaRules,
     start: ReplicationStart,
     id: i64,
-    db: Database,
+    db: Arc<Database>,
     store: PagedStore,
-    writer: Mutex<Writer>,
+    /// The thread that writes the records, started by the first push.
+    writer: OnceLock<io::Result<RecordWriter>>,
     /// The bytes of records after which a commit is made.
     pub(crate) commit_bytes: usize,
     node_ways: Sorter,
@@ -134,7 +291,18 @@ impl StateBuilder {
         tags: bool,
         start: ReplicationStart,
     ) -> Result<Self, StateStoreError> {
-        let dir = dir.as_ref();
+        Self::create_with(dir.as_ref(), tags, start, env_limits())
+    }
+
+    /// [`create`](Self::create) with the limits of the sorts, or why they are not valid, which is found before the
+    /// state that is there is touched.
+    pub(crate) fn create_with(
+        dir: &Path,
+        tags: bool,
+        start: ReplicationStart,
+        limits: io::Result<[usize; 3]>,
+    ) -> Result<Self, StateStoreError> {
+        let limits = limits?;
         fs::create_dir_all(dir)?;
         ensure_unused(dir)?;
         remove_node_file(&dir.join(NODES_FILE))?;
@@ -145,15 +313,12 @@ impl StateBuilder {
             rules: AreaRules::default(),
             start,
             id: random_id(),
-            writer: Mutex::new(Writer {
-                txn: None,
-                bytes: 0,
-            }),
+            writer: OnceLock::new(),
             commit_bytes: COMMIT_BYTES,
-            db,
+            db: Arc::new(db),
             store: PagedStore::open(dir.join(NODES_FILE))?,
-            node_ways: Sorter::new(dir)?,
-            member_relations: Sorter::new(dir)?,
+            node_ways: Sorter::with_limits(dir, NODE_RANGE_SHIFT, limits),
+            member_relations: Sorter::with_limits(dir, MEMBER_RANGE_SHIFT, limits),
             nodes: 0,
             counts: [const { AtomicU64::new(0) }; 3],
         })
@@ -171,8 +336,14 @@ impl StateBuilder {
     /// # Errors
     /// If the file cannot be read or is not sorted, or the node file cannot be written.
     pub fn load_nodes(&mut self, pbf: &PbfReader) -> Result<u64, StateStoreError> {
+        let t = Instant::now();
         self.nodes = pbf.load_nodes(&mut self.store)?;
         self.store.preload()?;
+        info!(
+            nodes = self.nodes,
+            secs = t.elapsed().as_secs_f32(),
+            "loaded the nodes"
+        );
         Ok(self.nodes)
     }
 
@@ -186,8 +357,13 @@ impl StateBuilder {
     /// Adds the ways, relations and, if the state keeps tags, the tagged nodes of `block`. Blocks may come in any
     /// order and from any threads. Objects with negative IDs, which only editors' files have, are left out.
     ///
+    /// An `Ok` does not mean that the records are written to `state.redb`: another thread writes them, a moment
+    /// later. Its failure, such as a block's IDs that came twice or out of order, is the error of a later push, or of
+    /// [`finish`](Self::finish), and may be about another block than the one pushed, or one pushed from another
+    /// thread. Once the writing has failed, every push and `finish` is an error, the first of them with the cause.
+    ///
     /// # Errors
-    /// If `state.redb` or the sort's temporary files cannot be written.
+    /// If `state.redb` or the sort's temporary files cannot be written, now or for an earlier block.
     pub fn push(&self, block: &Block) -> Result<(), StateStoreError> {
         let tags = self.tags;
         let rules = &self.rules;
@@ -231,30 +407,35 @@ impl StateBuilder {
                 (table, Blocks::<Records>::stage(&records))
             },
         );
-        let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        for (table, staged) in &staged {
-            w.bytes += staged.len();
-            table.insert(w.txn(&self.db)?, staged)?;
-        }
-        if w.bytes >= self.commit_bytes {
-            w.commit()?;
-        }
-        Ok(())
+        let writer = self
+            .writer
+            .get_or_init(|| RecordWriter::spawn(&self.db, self.commit_bytes))
+            .as_ref()
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+        writer.send(staged)
     }
 
-    /// Finishes the state: sorts and writes the pair indexes, and commits the files. The state is whole once this
-    /// returns; before that, opening the directory is an error.
+    /// Finishes the state: waits for the records of the pushed blocks to be written, sorts and writes the pair indexes,
+    /// and commits the files. The state is whole once this returns; before that, opening the directory is an error.
     ///
     /// # Errors
-    /// If the sort or a file fails.
+    /// If the writing of the records of any pushed block failed, which it reports even if a push did, and then
+    /// commits nothing; or if the sort or a file fails.
     pub fn finish(mut self) -> Result<ImportStats, StateStoreError> {
         let t = Instant::now();
-        let mut writer = self
-            .writer
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut writer = match self.writer.into_inner() {
+            Some(Ok(records)) => records.finish()?,
+            Some(Err(e)) => return Err(e.into()),
+            None => Writer::default(),
+        };
         writer.commit()?;
-        NODE_WAYS.fill(&self.db, self.node_ways.finish()?, |_| Ok(()))?;
+        info!(secs = t.elapsed().as_secs_f32(), "committed the records");
+        let pairs = NODE_WAYS.fill(&self.db, self.node_ways.finish(), |_| Ok(()))?;
+        info!(
+            pairs,
+            secs = t.elapsed().as_secs_f32(),
+            "filled the ways through nodes"
+        );
         self.store.set_metadata(ID_KEY, &self.id.to_le_bytes())?;
         self.store.commit(IMPORT_REVISION)?;
         let meta = Meta {
@@ -271,9 +452,14 @@ impl StateBuilder {
             next: IMPORT_REVISION + 1,
             journal: None,
         };
-        MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish()?, |txn| {
+        let pairs = MEMBER_RELATIONS.fill(&self.db, self.member_relations.finish(), |txn| {
             meta::write_all(txn, &meta)
         })?;
+        info!(
+            pairs,
+            secs = t.elapsed().as_secs_f32(),
+            "filled the relations with each member"
+        );
         let [tagged_nodes, ways, relations] = self.counts.map(AtomicU64::into_inner);
         info!(secs = t.elapsed().as_secs_f32(), "finished the state");
         Ok(ImportStats {
@@ -307,7 +493,9 @@ impl StateBuilder {
         )?;
         let mut builder = Self::create(dir, opts.tags, start)?;
         builder.load_nodes(&reader)?;
+        let t = Instant::now();
         reader.par_unordered(Select::all(), |block| Ok(builder.push(&block)?))?;
+        info!(secs = t.elapsed().as_secs_f32(), "pushed the blocks");
         builder.finish()
     }
 }
