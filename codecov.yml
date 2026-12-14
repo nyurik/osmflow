@@ -15,6 +15,8 @@ component_management:
   individual_components:
     - component_id: osmflow
       paths: [ "crates/osmflow/**" ]
+    - component_id: osmflow-state
+      paths: [ "crates/osmflow-state/**" ]
     - component_id: osmflow-sync
       paths: [ "crates/osmflow-sync/**" ]
     - component_id: osmflow-cli
