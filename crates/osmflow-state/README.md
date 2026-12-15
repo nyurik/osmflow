@@ -10,7 +10,8 @@
 A complete current copy of OpenStreetMap's topology in local files, with no database: filled from a PBF file, then
 kept current by applying the replication diffs after it. Each batch of diffs goes to a `Sink`, with the objects that
 changed, the ways and relations that changed only because their members moved, and a `Reader` of the state as it was
-before the batch and one as it is after. A sink keeps something else current from it: a database, a SPARQL store, derived tables.
+before the batch and one as it is after. A sink keeps something else current from it: a database, a SPARQL store,
+derived tables.
 
 ```rust,no_run
 use std::io;

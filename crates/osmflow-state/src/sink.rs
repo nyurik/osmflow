@@ -35,11 +35,11 @@ pub trait Sink {
     /// One batch. It must be safe to receive the same batch twice: recovery after a crash may send it again.
     ///
     /// While this runs, [`Batch::reader`] reads the state as it will be after the batch, and [`Batch::before`] as it
-    /// was before. The state commits the batch
-    /// after this returns: an error stops the update, the state keeps its place before the batch, and the next update
-    /// sends the batch again; or, if [`applied`](Self::applied) shows that the sink does not have it and it has more
-    /// diffs than that update's [`max_diffs`](crate::UpdateOpts::max_diffs), discards it and sends its diffs in
-    /// smaller batches, under new revisions.
+    /// was before. The state commits the batch after this returns: an error stops the update, the state keeps its
+    /// place before the batch, and the next update sends the batch again; or, if [`applied`](Self::applied) shows that
+    /// the sink does not have it and it has more diffs than that update's
+    /// [`max_diffs`](crate::UpdateOpts::max_diffs), discards it and sends its diffs in smaller batches, under new
+    /// revisions.
     ///
     /// A read of [`Batch::reader`] that fails, as one of a damaged node page does, must fail this: a sink that
     /// commits after ignoring it has a batch the state cannot take back.
@@ -91,8 +91,8 @@ pub struct Batch<'a> {
     /// The state as it is after this batch. It is `Sync`, so a sink may read it from several threads.
     pub reader: &'a Reader<'a>,
     /// The state as committed before this batch: the records of the last commit, and the node locations as they were
-    /// before the batch. It is `Sync` as [`reader`](Self::reader) is, and reading it costs nothing unless a sink uses
-    /// it.
+    /// before the batch. It is `Sync` as [`reader`](Self::reader) is; it is one `redb` read transaction, and
+    /// nothing is read through it unless a sink uses it.
     pub before: &'a Reader<'a>,
 }
 

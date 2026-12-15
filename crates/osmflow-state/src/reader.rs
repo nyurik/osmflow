@@ -104,10 +104,7 @@ impl LocationReader<'_> {
     /// The location of node `id`: as the reader's `undo` has it, else the node file's.
     fn get(&mut self, id: i64) -> Option<Location> {
         let id = u64::try_from(id).ok()?;
-        match self.undo.binary_search_by_key(&id, |m| m.id) {
-            Ok(at) => self.undo[at].old,
-            Err(_) => self.reader.get(id),
-        }
+        undone(self.undo, id).unwrap_or_else(|| self.reader.get(id))
     }
 
     /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
@@ -125,6 +122,12 @@ impl LocationReader<'_> {
         found.extend(ids.iter().map(|&id| self.get(id)));
         Ok(self.store.check()?)
     }
+}
+
+/// The location `undo` gives node `id` before a batch, if the batch changed it.
+fn undone(undo: &[Moved], id: u64) -> Option<Option<Location>> {
+    let at = undo.binary_search_by_key(&id, |m| m.id).ok()?;
+    Some(undo[at].old)
 }
 
 /// The IDs of `range` that can be kept: not below 0. Empty if none are.
@@ -175,7 +178,9 @@ impl Reader<'_> {
     /// [`StateStoreError::Nodes`] naming the page, if a page the lookup needed cannot be decoded, which would
     /// otherwise read as a missing node.
     pub fn location(&self, id: i64) -> Result<Option<Location>, StateStoreError> {
-        let found = self.node_reader().get(id);
+        let found = u64::try_from(id)
+            .ok()
+            .and_then(|id| undone(self.undo, id).unwrap_or_else(|| self.store.get(id)));
         self.store.check()?;
         Ok(found)
     }
