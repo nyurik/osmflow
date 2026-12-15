@@ -1535,7 +1535,6 @@ impl Drop for PagedLoader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::nodes::codec::{MASK_RUN, u16_at};
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -1543,6 +1542,7 @@ mod tests {
     use rand::{RngExt as _, SeedableRng as _};
 
     use super::*;
+    use crate::nodes::codec::{MASK_RUN, u16_at};
     use crate::nodes::file::tests::TestFile;
     use crate::nodes::store::tests::{build, check, nodes, random_location};
 

@@ -20,10 +20,10 @@ use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-
-use crate::{Msg, deltas, file, raw_blob, state_text, write_files};
 use osmflow::osc::{Replication, sequence_path};
 use osmflow::{MemberType, Timestamp};
+
+use crate::{Msg, deltas, file, raw_blob, state_text, write_files};
 
 type Tags = Vec<(&'static str, &'static str)>;
 

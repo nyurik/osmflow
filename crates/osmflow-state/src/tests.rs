@@ -11,20 +11,22 @@ use std::{fs, io, thread};
 use MemberType::{Node, Relation, Way};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
-use osmflow::osc::{Fetch, OscError, Replication};
-use osmflow::{Location, MemberType, PbfError, PbfReader, Select};
+use osmflow::osc::{Fetch, Meta, OscError, Replication};
+use osmflow::{Location, MemberType, PbfError, PbfReader, Select, Timestamp};
 use osmflow_testkit::scenario::{damage_nodes, diffs, new, old, short_way};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
 use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
+use crate::Change::{Created, Deleted, Modified};
 use crate::meta::{Journal, Position, write_journal};
 use crate::sort::limits_from;
 use crate::state::{SinkHas, sink_has};
 use crate::{
-    Applied, Batch, DamageError, FilesError, FollowOpts, ImportOpts, MemberRelation, NodeWay,
-    Reader, ReplicationStart, Sink, SinkCheckError, State, StateBuilder, StateStoreError, Stop,
-    StopReason, UpdateError, UpdateOpts, UpdateStats, WayRecord,
+    Applied, Batch, Change, DamageError, Details, FilesError, FollowOpts, ImportOpts, MemberRecord,
+    MemberRelation, NodeVersion, NodeWay, Reader, RelationRecord, ReplicationStart, Sink,
+    SinkCheckError, State, StateBuilder, StateStoreError, Stop, StopReason, UpdateError,
+    UpdateOpts, UpdateStats, WayRecord, WayVersion,
 };
 
 /// Imports `objects` into `dir`, as at replication sequence 100.
@@ -56,10 +58,20 @@ struct Log {
     tried: Vec<(u64, RangeInclusive<u64>)>,
     revisions: Vec<u64>,
     seen: Vec<Seen>,
+    /// The revision and the changed nodes, ways and relations of every batch `apply` was given, the failed ones too.
+    recorded: Vec<Recorded>,
     ways: BTreeMap<i64, Vec<i64>>,
     /// Runs at the end of each batch.
     after: Option<Box<dyn Fn()>>,
 }
+
+/// A batch's revision and its changes as the batch lists them.
+type Recorded = (
+    u64,
+    Vec<Change<NodeVersion>>,
+    Vec<Change<WayVersion>>,
+    Vec<Change<RelationRecord>>,
+);
 
 /// What a batch showed the sink.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +95,12 @@ impl Sink for Log {
 
     fn apply(&mut self, batch: &Batch<'_>) -> Result<(), io::Error> {
         self.tried.push((batch.revision, batch.sequences.clone()));
+        self.recorded.push((
+            batch.revision,
+            batch.node_changes().unwrap(),
+            batch.way_changes().unwrap(),
+            batch.relation_changes().unwrap(),
+        ));
         if self.fail == Some(batch.revision) {
             self.fail = None;
             return Err(io::Error::other("the sink fails"));
@@ -136,7 +154,7 @@ fn one_by_one(until: u64) -> UpdateOpts {
 struct Dump {
     locations: Vec<Option<Location>>,
     ways: Vec<WayRecord>,
-    relations: Vec<crate::RelationRecord>,
+    relations: Vec<RelationRecord>,
     nodes: Vec<crate::NodeRecord>,
     through: Vec<NodeWay>,
     with: Vec<MemberRelation>,
@@ -1912,4 +1930,432 @@ fn limits_that_are_not_valid_fail_before_the_state_that_is_there_is_touched() {
     );
     let state = State::open(state_dir(dir.path())).unwrap();
     assert_eq!(state.reader().unwrap().ways_in(..).count(), 600);
+}
+
+/// A location in whole degrees, as the testkit's nodes have them.
+fn degrees(lat: i32, lon: i32) -> Location {
+    Location::new(lat * 1_000_000, lon * 1_000_000)
+}
+
+/// The tags and metadata of an object the testkit writes at `version`.
+fn details(tags: &[(&str, &str)], version: i32) -> Details {
+    Details {
+        tags: tags
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        meta: Meta {
+            version: Some(version),
+            timestamp: Some(Timestamp::from_secs(1_700_000_000 + i64::from(version))),
+            changeset: Some(100 + i64::from(version)),
+            uid: Some(7),
+            user: Some("bob".into()),
+        },
+    }
+}
+
+fn node_version(id: i64, lat_lon: (i32, i32), details: Option<Details>) -> NodeVersion {
+    NodeVersion {
+        id,
+        location: Some(degrees(lat_lon.0, lat_lon.1)),
+        details,
+    }
+}
+
+/// A way with the locations of its nodes, given in whole degrees as both coordinates.
+fn way_version(
+    id: i64,
+    nodes: &[i64],
+    whole: &[Option<i32>],
+    details: Option<Details>,
+) -> WayVersion {
+    let area = nodes.first() == nodes.last()
+        && details.as_ref().is_some_and(|d| d.tags[0].0 == "building");
+    WayVersion {
+        way: WayRecord {
+            id,
+            nodes: nodes.to_vec(),
+            area,
+            details,
+        },
+        locations: whole.iter().map(|d| d.map(|d| degrees(d, d))).collect(),
+    }
+}
+
+fn relation(
+    id: i64,
+    members: &[(MemberType, i64, &str)],
+    details: Option<Details>,
+) -> RelationRecord {
+    RelationRecord {
+        id,
+        members: members
+            .iter()
+            .map(|&(kind, id, role)| MemberRecord {
+                kind,
+                id,
+                role: role.to_owned(),
+            })
+            .collect(),
+        area: details
+            .as_ref()
+            .is_some_and(|d| d.tags[0].1 == "multipolygon"),
+        details,
+    }
+}
+
+fn modified<T>(before: T, after: T) -> Change<T> {
+    Modified { before, after }
+}
+
+/// What each batch of the diffs `diffs()` makes lists as changes, in one batch.
+#[test]
+fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
+    let dir = TempDir::new().unwrap();
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    let all = UpdateOpts {
+        max_diffs: 3,
+        ..UpdateOpts::default()
+    };
+    state.update(&replication, &mut log, &all).unwrap();
+    let [(revision, nodes, ways, relations)] = &log.recorded[..] else {
+        panic!("one batch");
+    };
+    assert_eq!(*revision, 2);
+    assert_eq!(
+        nodes[..],
+        [
+            modified(
+                node_version(2, (20, 20), Some(details(&[("amenity", "cafe")], 1))),
+                node_version(
+                    2,
+                    (21, 21),
+                    Some(details(&[("amenity", "cafe"), ("name", "X")], 2))
+                ),
+            ),
+            Deleted(node_version(6, (60, 60), None)),
+            Created(node_version(7, (71, 71), None)),
+        ]
+    );
+    // Way 13 was created and deleted in the batch, so it is in neither state; way 12 lost node 6, which is not stored
+    // after the batch
+    assert_eq!(
+        ways[..],
+        [
+            modified(
+                way_version(
+                    10,
+                    &[1, 2, 3],
+                    &[Some(10), Some(20), Some(30)],
+                    Some(details(&[("highway", "residential")], 1))
+                ),
+                way_version(
+                    10,
+                    &[1, 3],
+                    &[Some(10), Some(30)],
+                    Some(details(&[("highway", "residential")], 2))
+                ),
+            ),
+            modified(
+                way_version(
+                    12,
+                    &[5, 6],
+                    &[Some(50), Some(60)],
+                    Some(details(&[("highway", "path")], 1))
+                ),
+                way_version(
+                    12,
+                    &[5, 6, 7],
+                    &[Some(50), None, Some(71)],
+                    Some(details(&[("highway", "path")], 2))
+                ),
+            ),
+        ]
+    );
+    // Relation 20 only moved: its node 6 is deleted
+    let moved = relation(
+        20,
+        &[(Way, 10, "outer"), (Node, 6, "")],
+        Some(details(&[("type", "multipolygon")], 1)),
+    );
+    assert_eq!(
+        relations[..],
+        [
+            modified(moved.clone(), moved),
+            modified(
+                relation(
+                    21,
+                    &[(Way, 11, ""), (Node, 2, "stop")],
+                    Some(details(&[("type", "route")], 1))
+                ),
+                relation(
+                    21,
+                    &[(Way, 11, ""), (Way, 12, "x")],
+                    Some(details(&[("type", "route"), ("name", "r")], 2))
+                ),
+            ),
+        ]
+    );
+}
+
+/// The nine diffs of revisions 2 to 7 of the batches test.
+fn batch_diffs() -> [Vec<(Do, Obj)>; 9] {
+    [
+        // Revision 2: created. Node 30 is not in the state, so it is created though the diff modifies it, and node 31
+        // is deleted without having been there; way 14 has node 40, which is not stored
+        vec![
+            (Do::Create, node(8, 80, 80).tag("shop", "bakery")),
+            (Do::Modify, node(30, 30, 30).ver(2)),
+            (Do::Delete, node(31, 31, 31).ver(2)),
+            (Do::Create, way(14, &[1, 2, 40]).tag("highway", "path")),
+            (Do::Create, rel(23, &[(Way, 14, "")]).tag("type", "route")),
+        ],
+        // Revision 3: deleted
+        vec![
+            (Do::Delete, node(8, 80, 80).ver(2)),
+            (Do::Delete, way(14, &[]).ver(2)),
+            (Do::Delete, rel(23, &[]).ver(2)),
+        ],
+        // Revision 4: created and deleted in one batch
+        vec![
+            (Do::Create, way(15, &[1, 3])),
+            (Do::Create, node(9, 90, 90)),
+        ],
+        vec![
+            (Do::Delete, way(15, &[]).ver(2)),
+            (Do::Delete, node(9, 90, 90).ver(2)),
+        ],
+        // Revision 5: deleted and created again in one batch; way 11 and relation 21 only move with node 4
+        vec![
+            (Do::Delete, way(12, &[]).ver(2)),
+            (Do::Delete, node(4, 40, 40).ver(2)),
+        ],
+        vec![
+            (Do::Create, way(12, &[5, 6]).tag("highway", "foot").ver(3)),
+            (Do::Create, node(4, 44, 44).ver(3)),
+        ],
+        // Revision 6: one way in two diffs
+        vec![(
+            Do::Modify,
+            way(10, &[1, 2])
+                .tag("highway", "residential")
+                .tag("lit", "yes")
+                .ver(2),
+        )],
+        vec![(
+            Do::Modify,
+            way(10, &[1, 3]).tag("highway", "residential").ver(3),
+        )],
+        // Revision 7: a version that goes backwards
+        vec![(
+            Do::Modify,
+            way(10, &[1, 3]).tag("highway", "residential").ver(2),
+        )],
+    ]
+}
+
+#[test]
+fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let diffs = batch_diffs();
+    let replication = stream(
+        &dir.path().join("diffs"),
+        101,
+        &diffs.each_ref().map(Vec::as_slice),
+    );
+    let mut state = State::open(state_dir(dir.path())).unwrap();
+    let mut log = Log::default();
+    for (max_diffs, until) in [(1, 102), (2, 106), (2, 108), (1, 109)] {
+        let opts = UpdateOpts {
+            max_diffs,
+            until: Some(until),
+            ..UpdateOpts::default()
+        };
+        state.update(&replication, &mut log, &opts).unwrap();
+    }
+    assert_eq!(
+        log.recorded.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [2, 3, 4, 5, 6, 7]
+    );
+    let recorded = &log.recorded;
+    assert_created_and_deleted(recorded);
+    assert_moved_nodes(recorded);
+    assert_merged_ways(recorded);
+}
+
+/// Revisions 2 to 4: created, deleted, and created and deleted in one batch.
+fn assert_created_and_deleted(recorded: &[Recorded]) {
+    let bakery = node_version(8, (80, 80), Some(details(&[("shop", "bakery")], 1)));
+    let path = way_version(
+        14,
+        &[1, 2, 40],
+        &[Some(10), Some(20), None],
+        Some(details(&[("highway", "path")], 1)),
+    );
+    let route = relation(23, &[(Way, 14, "")], Some(details(&[("type", "route")], 1)));
+    assert_eq!(
+        recorded[0].1[..],
+        [
+            Created(bakery.clone()),
+            Created(node_version(30, (30, 30), None))
+        ]
+    );
+    assert_eq!(recorded[0].2[..], [Created(path.clone())]);
+    assert_eq!(recorded[0].3[..], [Created(route.clone())]);
+    assert_eq!(recorded[1].1[..], [Deleted(bakery)]);
+    assert_eq!(recorded[1].2[..], [Deleted(path)]);
+    assert_eq!(recorded[1].3[..], [Deleted(route)]);
+
+    assert_eq!(
+        (&recorded[2].1, &recorded[2].2, &recorded[2].3),
+        (&vec![], &vec![], &vec![])
+    );
+}
+
+/// Revision 5: node 4 deleted and created again moves what has it.
+fn assert_moved_nodes(recorded: &[Recorded]) {
+    let building = Some(details(&[("building", "yes")], 1));
+    assert_eq!(
+        recorded[3].1[..],
+        [modified(
+            node_version(4, (40, 40), None),
+            node_version(4, (44, 44), None)
+        )]
+    );
+    let way_11 =
+        |degrees: [Option<i32>; 4]| way_version(11, &[3, 4, 5, 3], &degrees, building.clone());
+    assert_eq!(
+        recorded[3].2[..],
+        [
+            modified(
+                way_11([Some(30), Some(40), Some(50), Some(30)]),
+                way_11([Some(30), Some(44), Some(50), Some(30)])
+            ),
+            modified(
+                way_version(
+                    12,
+                    &[5, 6],
+                    &[Some(50), Some(60)],
+                    Some(details(&[("highway", "path")], 1))
+                ),
+                way_version(
+                    12,
+                    &[5, 6],
+                    &[Some(50), Some(60)],
+                    Some(details(&[("highway", "foot")], 3))
+                ),
+            ),
+        ]
+    );
+    let stop = relation(
+        21,
+        &[(Way, 11, ""), (Node, 2, "stop")],
+        Some(details(&[("type", "route")], 1)),
+    );
+    assert_eq!(recorded[3].3[..], [modified(stop.clone(), stop)]);
+}
+
+/// Revisions 6 and 7: a way in two diffs, and a version that goes backwards.
+fn assert_merged_ways(recorded: &[Recorded]) {
+    // Way 10 has the same two diffs' last version as after, and the committed one as before; its relation 20 moved
+    let way_10 = |nodes: &[i64], tags: &[(&str, &str)], version| {
+        let degrees: Vec<_> = nodes
+            .iter()
+            .map(|&n| Some(i32::try_from(n).unwrap() * 10))
+            .collect();
+        way_version(10, nodes, &degrees, Some(details(tags, version)))
+    };
+    let residential = [("highway", "residential")];
+    assert_eq!(
+        recorded[4].2[..],
+        [modified(
+            way_10(&[1, 2, 3], &residential, 1),
+            way_10(&[1, 3], &residential, 3)
+        )]
+    );
+    // The version goes back from 3 to 2, as stored
+    assert_eq!(
+        recorded[5].2[..],
+        [modified(
+            way_10(&[1, 3], &residential, 3),
+            way_10(&[1, 3], &residential, 2)
+        )]
+    );
+    let outer = relation(
+        20,
+        &[(Way, 10, "outer"), (Node, 6, "")],
+        Some(details(&[("type", "multipolygon")], 1)),
+    );
+    for batch in &recorded[4..] {
+        assert_eq!(batch.3[..], [modified(outer.clone(), outer.clone())]);
+        assert_eq!(batch.1[..], []);
+    }
+}
+
+/// A batch's node, way and relation changes, without its revision.
+type Lists<'a> = (
+    &'a [Change<NodeVersion>],
+    &'a [Change<WayVersion>],
+    &'a [Change<RelationRecord>],
+);
+
+/// The changes of each batch, without its revision.
+fn lists(log: &Log) -> Vec<Lists<'_>> {
+    log.recorded
+        .iter()
+        .map(|r| (&r.1[..], &r.2[..], &r.3[..]))
+        .collect()
+}
+
+#[test]
+fn batches_after_a_discarded_one_see_the_committed_state_as_before() {
+    let (expected_dir, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (replication, mut expected, mut state) = started(expected_dir.path(), true);
+    state
+        .update(&replication, &mut expected, &one_by_one(103))
+        .unwrap();
+
+    // The batch of all three diffs fails, and the diffs are batched again one by one
+    let (replication, mut log, mut state) = failed_large_batch(dir.path());
+    assert_eq!(log.recorded.len(), 1);
+    state
+        .update(&replication, &mut log, &one_by_one(103))
+        .unwrap();
+    assert_eq!(
+        log.recorded.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [2, 3, 4, 5]
+    );
+    assert_eq!(lists(&log)[1..], lists(&expected));
+    // Node 2 moved in the first batch: the third batch's way 10 has it there before, and the second batch's node 6
+    // was where the committed state had it, though the discarded batch deleted it
+    let way = log.recorded[3].2[0].before().unwrap();
+    assert_eq!(
+        way.locations,
+        [
+            Some(degrees(10, 10)),
+            Some(degrees(21, 21)),
+            Some(degrees(30, 30))
+        ]
+    );
+    assert_eq!(
+        log.recorded[2].1[..],
+        [Deleted(node_version(6, (60, 60), None))]
+    );
+}
+
+#[test]
+fn a_batch_sent_again_has_the_same_changes() {
+    let dir = TempDir::new().unwrap();
+    let (replication, mut log, mut state) = started(dir.path(), true);
+    log.fail = Some(2);
+    state
+        .update(&replication, &mut log, &one_by_one(102))
+        .unwrap_err();
+    state
+        .update(&replication, &mut log, &one_by_one(102))
+        .unwrap();
+    assert_eq!(log.tried[..2], [(2, 101..=101), (2, 101..=101)]);
+    assert_eq!(lists(&log)[0], lists(&log)[1]);
+    assert_eq!(log.recorded[0].1.len(), 2);
 }

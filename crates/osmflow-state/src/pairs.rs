@@ -6,7 +6,6 @@
 use std::{io, thread};
 
 use crossbeam_channel::{Receiver, bounded};
-
 use osmflow::varint;
 use redb::{Database, Durability, WriteTransaction};
 

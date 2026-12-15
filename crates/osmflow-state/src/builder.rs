@@ -8,7 +8,6 @@ use std::time::Instant;
 use std::{fs, io};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::Replication;
