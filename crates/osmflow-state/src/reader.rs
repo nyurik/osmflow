@@ -11,6 +11,7 @@ use crate::pairs::PairIndex;
 use crate::records::{
     NodeRecord, Record, Records, RelationRecord, WayRecord, kind_number, kind_of_key, member_key,
 };
+use crate::update::Moved;
 use crate::{DamageError, StateStoreError};
 
 pub(crate) const WAYS: Blocks<Records> = Blocks::new("ways");
@@ -85,6 +86,9 @@ pub struct Reader<'a> {
     pub(crate) store: &'a PagedStore,
     pub(crate) snapshot: Snap<'a>,
     pub(crate) tags: bool,
+    /// The node locations a batch changed, as they were before it, by ID, for the reader of the state before a batch;
+    /// empty otherwise. A lookup of one of them gives that location, not the node file's.
+    pub(crate) undo: &'a [Moved],
 }
 
 /// Reads node locations for one thread, from [`Reader::node_reader`]. It keeps the blocks it read decoded, so it is
@@ -93,9 +97,19 @@ pub struct Reader<'a> {
 pub struct LocationReader<'a> {
     store: &'a PagedStore,
     reader: PagedReader<'a>,
+    undo: &'a [Moved],
 }
 
 impl LocationReader<'_> {
+    /// The location of node `id`: as the reader's `undo` has it, else the node file's.
+    fn get(&mut self, id: i64) -> Option<Location> {
+        let id = u64::try_from(id).ok()?;
+        match self.undo.binary_search_by_key(&id, |m| m.id) {
+            Ok(at) => self.undo[at].old,
+            Err(_) => self.reader.get(id),
+        }
+    }
+
     /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
     /// is not in the file.
     ///
@@ -108,10 +122,7 @@ impl LocationReader<'_> {
         found: &mut Vec<Option<Location>>,
     ) -> Result<(), StateStoreError> {
         found.clear();
-        found.extend(ids.iter().map(|&id| {
-            let id = u64::try_from(id).ok()?;
-            self.reader.get(id)
-        }));
+        found.extend(ids.iter().map(|&id| self.get(id)));
         Ok(self.store.check()?)
     }
 }
@@ -154,6 +165,7 @@ impl Reader<'_> {
         LocationReader {
             store: self.store,
             reader: self.store.reader(),
+            undo: self.undo,
         }
     }
 
@@ -163,7 +175,7 @@ impl Reader<'_> {
     /// [`StateStoreError::Nodes`] naming the page, if a page the lookup needed cannot be decoded, which would
     /// otherwise read as a missing node.
     pub fn location(&self, id: i64) -> Result<Option<Location>, StateStoreError> {
-        let found = u64::try_from(id).ok().and_then(|id| self.store.get(id));
+        let found = self.node_reader().get(id);
         self.store.check()?;
         Ok(found)
     }

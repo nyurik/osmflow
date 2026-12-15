@@ -146,6 +146,7 @@ impl State {
             store: &self.store,
             snapshot: Snap::Read(Box::new(ReadSnapshot::new(self.db.begin_read()?))),
             tags: self.tags,
+            undo: &[],
         })
     }
 
@@ -397,6 +398,16 @@ impl State {
                 store: &self.store,
                 snapshot: Snap::Write(&snapshot),
                 tags: self.tags,
+                undo: &[],
+            };
+            // The write transaction has not committed, so a read transaction sees the state before the batch
+            let before = Reader {
+                store: &self.store,
+                snapshot: Snap::Read(Box::new(ReadSnapshot::new(
+                    self.db.begin_read().map_err(StateStoreError::from)?,
+                ))),
+                tags: self.tags,
+                undo: &moved,
             };
             sink.apply(&Batch {
                 id: at.id,
@@ -406,6 +417,7 @@ impl State {
                 changes: &changes,
                 moved_ways: &written.moved_ways,
                 moved_relations: &written.moved_relations,
+                before: &before,
                 reader: &reader,
             })
             .map_err(UpdateError::Sink)?;

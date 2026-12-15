@@ -9,8 +9,8 @@
 
 A complete current copy of OpenStreetMap's topology in local files, with no database: filled from a PBF file, then
 kept current by applying the replication diffs after it. Each batch of diffs goes to a `Sink`, with the objects that
-changed, the ways and relations that changed only because their members moved, and a `Reader` of the state as it is
-after the batch. A sink keeps something else current from it: a database, a SPARQL store, derived tables.
+changed, the ways and relations that changed only because their members moved, and a `Reader` of the state as it was
+before the batch and one as it is after. A sink keeps something else current from it: a database, a SPARQL store, derived tables.
 
 ```rust,no_run
 use std::io;
@@ -104,7 +104,8 @@ There is no database to referee, so an update orders its writes to recover from 
 2. the new locations are written to `nodes.cache`, not yet committed;
 3. in one `redb` transaction, not yet committed: the records, both pair indexes and the revision;
 4. the sink's `apply` runs, reading the uncommitted transaction and the node file through `Batch::reader`, so it sees
-   the state as it is after the batch; an error from it ends the update, and the transaction is dropped;
+   the state as it is after the batch, and the last commit and the journal's old locations through `Batch::before`,
+   so it sees the state as it was before; an error from it ends the update, and the transaction is dropped;
 5. the transaction is committed;
 6. `nodes.cache` is committed, stamped with the revision;
 7. a remote stream's cached diffs of the sequences before the batch's last are deleted
@@ -170,6 +171,37 @@ reader inside `apply` take turns, as `redb` opens a table in a write transaction
 `Reader::ways_in`, `relations_in`, `tagged_nodes_in` and `relations_with` are specified surface for library users, who
 read a state that is not being updated: the first three scan an ID range, so a pass over everything can be split
 between threads, and the last finds the relations that have members.
+
+`Batch::before` reads the records as the last commit has them, which the batch's transaction does not touch until it
+commits, and the node locations the batch changed as the journal keeps them; nothing is read or copied until a sink
+uses it. `Batch::node_changes`, `way_changes` and `relation_changes` list the changed objects as `Change::Created`,
+`Modified` or `Deleted`, with the object before, after, or both, by joining the two readers' answers for the IDs of
+`changes` and, for ways and relations, `moved_ways` and `moved_relations`. An object that several diffs of the batch
+touch is listed once, from the committed state to its last version; one created and deleted in the batch is not listed.
+
+```rust,no_run
+use osmflow_state::{Applied, Batch, Sink, StateStoreError};
+
+/// Prints each changed way's nodes and their locations before and after a batch.
+struct PrintWays;
+
+impl Sink for PrintWays {
+    type Error = StateStoreError;
+
+    fn applied(&mut self) -> Result<Option<Applied>, StateStoreError> {
+        Ok(None)
+    }
+
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), StateStoreError> {
+        for change in batch.way_changes()? {
+            let before = change.before().map(|w| (&w.way.nodes, &w.locations));
+            let after = change.after().map(|w| (&w.way.nodes, &w.locations));
+            println!("before {before:?}, after {after:?}");
+        }
+        Ok(())
+    }
+}
+```
 
 ### Damaged node pages
 
