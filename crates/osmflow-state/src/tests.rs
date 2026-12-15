@@ -1933,13 +1933,13 @@ fn limits_that_are_not_valid_fail_before_the_state_that_is_there_is_touched() {
 }
 
 /// A location in whole degrees, as the testkit's nodes have them.
-fn degrees(lat: i32, lon: i32) -> Option<Location> {
-    Some(Location::new(lat * 1_000_000, lon * 1_000_000))
+fn degrees(lat: i32, lon: i32) -> Location {
+    Location::new(lat * 1_000_000, lon * 1_000_000)
 }
 
 /// The tags and metadata of an object the testkit writes at `version`.
-fn details(tags: &[(&str, &str)], version: i32) -> Option<Details> {
-    Some(Details {
+fn details(tags: &[(&str, &str)], version: i32) -> Details {
+    Details {
         tags: tags
             .iter()
             .map(|&(k, v)| (k.to_owned(), v.to_owned()))
@@ -1951,13 +1951,13 @@ fn details(tags: &[(&str, &str)], version: i32) -> Option<Details> {
             uid: Some(7),
             user: Some("bob".into()),
         },
-    })
+    }
 }
 
 fn node_version(id: i64, lat_lon: (i32, i32), details: Option<Details>) -> NodeVersion {
     NodeVersion {
         id,
-        location: degrees(lat_lon.0, lat_lon.1),
+        location: Some(degrees(lat_lon.0, lat_lon.1)),
         details,
     }
 }
@@ -1978,10 +1978,7 @@ fn way_version(
             area,
             details,
         },
-        locations: whole
-            .iter()
-            .map(|d| d.and_then(|d| degrees(d, d)))
-            .collect(),
+        locations: whole.iter().map(|d| d.map(|d| degrees(d, d))).collect(),
     }
 }
 
@@ -2029,11 +2026,11 @@ fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
         nodes[..],
         [
             modified(
-                node_version(2, (20, 20), details(&[("amenity", "cafe")], 1)),
+                node_version(2, (20, 20), Some(details(&[("amenity", "cafe")], 1))),
                 node_version(
                     2,
                     (21, 21),
-                    details(&[("amenity", "cafe"), ("name", "X")], 2)
+                    Some(details(&[("amenity", "cafe"), ("name", "X")], 2))
                 ),
             ),
             Deleted(node_version(6, (60, 60), None)),
@@ -2050,13 +2047,13 @@ fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
                     10,
                     &[1, 2, 3],
                     &[Some(10), Some(20), Some(30)],
-                    details(&[("highway", "residential")], 1)
+                    Some(details(&[("highway", "residential")], 1))
                 ),
                 way_version(
                     10,
                     &[1, 3],
                     &[Some(10), Some(30)],
-                    details(&[("highway", "residential")], 2)
+                    Some(details(&[("highway", "residential")], 2))
                 ),
             ),
             modified(
@@ -2064,13 +2061,13 @@ fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
                     12,
                     &[5, 6],
                     &[Some(50), Some(60)],
-                    details(&[("highway", "path")], 1)
+                    Some(details(&[("highway", "path")], 1))
                 ),
                 way_version(
                     12,
                     &[5, 6, 7],
                     &[Some(50), None, Some(71)],
-                    details(&[("highway", "path")], 2)
+                    Some(details(&[("highway", "path")], 2))
                 ),
             ),
         ]
@@ -2079,7 +2076,7 @@ fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
     let moved = relation(
         20,
         &[(Way, 10, "outer"), (Node, 6, "")],
-        details(&[("type", "multipolygon")], 1),
+        Some(details(&[("type", "multipolygon")], 1)),
     );
     assert_eq!(
         relations[..],
@@ -2089,23 +2086,21 @@ fn a_batch_lists_what_it_created_modified_and_deleted_against_the_import() {
                 relation(
                     21,
                     &[(Way, 11, ""), (Node, 2, "stop")],
-                    details(&[("type", "route")], 1)
+                    Some(details(&[("type", "route")], 1))
                 ),
                 relation(
                     21,
                     &[(Way, 11, ""), (Way, 12, "x")],
-                    details(&[("type", "route"), ("name", "r")], 2)
+                    Some(details(&[("type", "route"), ("name", "r")], 2))
                 ),
             ),
         ]
     );
 }
 
-#[test]
-fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
-    let dir = TempDir::new().unwrap();
-    import(dir.path(), &old(), true);
-    let diffs: [Vec<(Do, Obj)>; 9] = [
+/// The nine diffs of revisions 2 to 7 of the batches test.
+fn batch_diffs() -> [Vec<(Do, Obj)>; 9] {
+    [
         // Revision 2: created. Node 30 is not in the state, so it is created though the diff modifies it, and node 31
         // is deleted without having been there; way 14 has node 40, which is not stored
         vec![
@@ -2156,7 +2151,14 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
             Do::Modify,
             way(10, &[1, 3]).tag("highway", "residential").ver(2),
         )],
-    ];
+    ]
+}
+
+#[test]
+fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let diffs = batch_diffs();
     let replication = stream(
         &dir.path().join("diffs"),
         101,
@@ -2177,15 +2179,21 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
         [2, 3, 4, 5, 6, 7]
     );
     let recorded = &log.recorded;
+    assert_created_and_deleted(recorded);
+    assert_moved_nodes(recorded);
+    assert_merged_ways(recorded);
+}
 
-    let bakery = node_version(8, (80, 80), details(&[("shop", "bakery")], 1));
+/// Revisions 2 to 4: created, deleted, and created and deleted in one batch.
+fn assert_created_and_deleted(recorded: &[Recorded]) {
+    let bakery = node_version(8, (80, 80), Some(details(&[("shop", "bakery")], 1)));
     let path = way_version(
         14,
         &[1, 2, 40],
         &[Some(10), Some(20), None],
-        details(&[("highway", "path")], 1),
+        Some(details(&[("highway", "path")], 1)),
     );
-    let route = relation(23, &[(Way, 14, "")], details(&[("type", "route")], 1));
+    let route = relation(23, &[(Way, 14, "")], Some(details(&[("type", "route")], 1)));
     assert_eq!(
         recorded[0].1[..],
         [
@@ -2203,8 +2211,11 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
         (&recorded[2].1, &recorded[2].2, &recorded[2].3),
         (&vec![], &vec![], &vec![])
     );
+}
 
-    let building = details(&[("building", "yes")], 1);
+/// Revision 5: node 4 deleted and created again moves what has it.
+fn assert_moved_nodes(recorded: &[Recorded]) {
+    let building = Some(details(&[("building", "yes")], 1));
     assert_eq!(
         recorded[3].1[..],
         [modified(
@@ -2226,13 +2237,13 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
                     12,
                     &[5, 6],
                     &[Some(50), Some(60)],
-                    details(&[("highway", "path")], 1)
+                    Some(details(&[("highway", "path")], 1))
                 ),
                 way_version(
                     12,
                     &[5, 6],
                     &[Some(50), Some(60)],
-                    details(&[("highway", "foot")], 3)
+                    Some(details(&[("highway", "foot")], 3))
                 ),
             ),
         ]
@@ -2240,14 +2251,20 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
     let stop = relation(
         21,
         &[(Way, 11, ""), (Node, 2, "stop")],
-        details(&[("type", "route")], 1),
+        Some(details(&[("type", "route")], 1)),
     );
     assert_eq!(recorded[3].3[..], [modified(stop.clone(), stop)]);
+}
 
+/// Revisions 6 and 7: a way in two diffs, and a version that goes backwards.
+fn assert_merged_ways(recorded: &[Recorded]) {
     // Way 10 has the same two diffs' last version as after, and the committed one as before; its relation 20 moved
     let way_10 = |nodes: &[i64], tags: &[(&str, &str)], version| {
-        let degrees: Vec<_> = nodes.iter().map(|&n| Some(n as i32 * 10)).collect();
-        way_version(10, nodes, &degrees, details(tags, version))
+        let degrees: Vec<_> = nodes
+            .iter()
+            .map(|&n| Some(i32::try_from(n).unwrap() * 10))
+            .collect();
+        way_version(10, nodes, &degrees, Some(details(tags, version)))
     };
     let residential = [("highway", "residential")];
     assert_eq!(
@@ -2268,22 +2285,23 @@ fn changes_are_created_deleted_moved_and_merged_across_the_diffs_of_a_batch() {
     let outer = relation(
         20,
         &[(Way, 10, "outer"), (Node, 6, "")],
-        details(&[("type", "multipolygon")], 1),
+        Some(details(&[("type", "multipolygon")], 1)),
     );
     for batch in &recorded[4..] {
         assert_eq!(batch.3[..], [modified(outer.clone(), outer.clone())]);
-        assert!(batch.1.is_empty());
+        assert_eq!(batch.1[..], []);
     }
 }
 
+/// A batch's node, way and relation changes, without its revision.
+type Lists<'a> = (
+    &'a [Change<NodeVersion>],
+    &'a [Change<WayVersion>],
+    &'a [Change<RelationRecord>],
+);
+
 /// The changes of each batch, without its revision.
-fn lists(
-    log: &Log,
-) -> Vec<(
-    &[Change<NodeVersion>],
-    &[Change<WayVersion>],
-    &[Change<RelationRecord>],
-)> {
+fn lists(log: &Log) -> Vec<Lists<'_>> {
     log.recorded
         .iter()
         .map(|r| (&r.1[..], &r.2[..], &r.3[..]))
@@ -2314,7 +2332,11 @@ fn batches_after_a_discarded_one_see_the_committed_state_as_before() {
     let way = log.recorded[3].2[0].before().unwrap();
     assert_eq!(
         way.locations,
-        [degrees(10, 10), degrees(21, 21), degrees(30, 30)]
+        [
+            Some(degrees(10, 10)),
+            Some(degrees(21, 21)),
+            Some(degrees(30, 30))
+        ]
     );
     assert_eq!(
         log.recorded[2].1[..],

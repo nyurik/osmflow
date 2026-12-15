@@ -104,7 +104,7 @@ impl LocationReader<'_> {
     /// The location of node `id`: as the reader's `undo` has it, else the node file's.
     fn get(&mut self, id: i64) -> Option<Location> {
         let id = u64::try_from(id).ok()?;
-        undone(self.undo, id).unwrap_or_else(|| self.reader.get(id))
+        undone(self.undo, id).map_or_else(|| self.reader.get(id), |m| m.old)
     }
 
     /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
@@ -124,10 +124,11 @@ impl LocationReader<'_> {
     }
 }
 
-/// The location `undo` gives node `id` before a batch, if the batch changed it.
-fn undone(undo: &[Moved], id: u64) -> Option<Option<Location>> {
-    let at = undo.binary_search_by_key(&id, |m| m.id).ok()?;
-    Some(undo[at].old)
+/// The entry of `undo` for node `id`, if the batch changed it: its `old` is the location before the batch.
+fn undone(undo: &[Moved], id: u64) -> Option<&Moved> {
+    undo.binary_search_by_key(&id, |m| m.id)
+        .ok()
+        .map(|at| &undo[at])
 }
 
 /// The IDs of `range` that can be kept: not below 0. Empty if none are.
@@ -180,7 +181,7 @@ impl Reader<'_> {
     pub fn location(&self, id: i64) -> Result<Option<Location>, StateStoreError> {
         let found = u64::try_from(id)
             .ok()
-            .and_then(|id| undone(self.undo, id).unwrap_or_else(|| self.store.get(id)));
+            .and_then(|id| undone(self.undo, id).map_or_else(|| self.store.get(id), |m| m.old));
         self.store.check()?;
         Ok(found)
     }
