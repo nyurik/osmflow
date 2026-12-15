@@ -6,13 +6,12 @@
 //! made ready while the one before is being written.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError, RwLock};
-use std::{iter, mem, vec};
+use std::{env, iter, mem, vec};
 
 use rayon::prelude::*;
 use tempfile::tempfile_in;
