@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.2](https://github.com/nyurik/osmflow/compare/osmflow-sync-v0.18.1...osmflow-sync-v0.18.2) - 2026-12-15
+
+### Other
+
+- updated the following local packages: osmflow, osmflow-state
+
 ## [0.18.1](https://github.com/nyurik/osmflow/compare/osmflow-sync-v0.18.0...osmflow-sync-v0.18.1) - 2026-12-12
 
 ### Other

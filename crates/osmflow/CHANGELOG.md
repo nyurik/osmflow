@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0](https://github.com/nyurik/osmflow/compare/osmflow-v0.16.0...osmflow-v0.17.0) - 2026-12-15
+
+### Added
+
+- *(state)* [**breaking**] give a sink the state before each batch and its changes as before/after ([#89](https://github.com/nyurik/osmflow/pull/89))
+
 ## [0.16.0](https://github.com/nyurik/osmflow/compare/osmflow-v0.15.0...osmflow-v0.16.0) - 2026-12-10
 
 ### Added
