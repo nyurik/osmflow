@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.3](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.18.2...osmflow-cli-v0.18.3) - 2026-12-18
+
+### Added
+
+- *(state)* parallel range scans of ways, relations and tagged nodes ([#91](https://github.com/nyurik/osmflow/pull/91))
+
 ## [0.18.2](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.18.1...osmflow-cli-v0.18.2) - 2026-12-15
 
 ### Added
