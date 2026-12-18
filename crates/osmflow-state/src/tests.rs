@@ -15,6 +15,7 @@ use osmflow::osc::{Fetch, Meta, OscError, Replication};
 use osmflow::{Location, MemberType, PbfError, PbfReader, Select, Timestamp};
 use osmflow_testkit::scenario::{damage_nodes, diffs, new, old, short_way};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
+use rayon::iter::ParallelIterator as _;
 use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
@@ -1244,6 +1245,124 @@ fn a_journal_of_another_revision_and_another_format_are_refused() {
             expected: 1
         }))
     ));
+}
+
+/// IDs around block edges (256 IDs per block), far apart, and in a few blocks together.
+const SPREAD: [i64; 12] = [
+    1, 2, 255, 256, 257, 511, 512, 1000, 5000, 70_000, 70_001, 9_000_000,
+];
+
+#[test]
+fn parallel_scans_equal_sequential_scans() {
+    let dir = TempDir::new().unwrap();
+    let mut objects = vec![node(1, 1, 1), node(2, 2, 2)];
+    for id in SPREAD {
+        objects.push(node(id + 100_000_000, 3, 3).tag("amenity", "cafe"));
+        objects.push(way(id, &[1, 2]).tag("highway", "path"));
+        objects.push(rel(id, &[(Node, 1, "")]).tag("type", "site"));
+    }
+    import(dir.path(), &objects, true);
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let r = state.reader().unwrap();
+    let ranges = [
+        (i64::MIN, i64::MAX),
+        (0, 300),
+        (256, 511),
+        (255, 256),
+        (257, 257),
+        (512, 69_999),
+        (70_001, 9_000_000),
+        (300, 400),
+        (10_000_000, 99_999_999),
+        (-5, 2),
+        (5, 4),
+    ];
+    for (lo, hi) in ranges {
+        let shifted = (
+            lo.saturating_add(100_000_000),
+            hi.saturating_add(100_000_000),
+        );
+        assert_eq!(
+            r.par_ways_in(lo..=hi)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            r.ways_in(lo..=hi).collect::<Result<Vec<_>, _>>().unwrap(),
+            "ways {lo}..={hi}"
+        );
+        assert_eq!(
+            r.par_relations_in(lo..=hi)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            r.relations_in(lo..=hi)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            "relations {lo}..={hi}"
+        );
+        assert_eq!(
+            r.par_tagged_nodes_in(shifted.0..=shifted.1)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            r.tagged_nodes_in(shifted.0..=shifted.1)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            "nodes {lo}..={hi}"
+        );
+    }
+    // The counts, so that equal empty scans do not pass
+    assert_eq!(r.par_ways_in(..).count(), SPREAD.len());
+    assert_eq!(r.par_ways_in(256..512).count(), 3);
+    assert_eq!(r.par_ways_in(300..400).count(), 0);
+    assert_eq!(r.par_tagged_nodes_in(..).count(), SPREAD.len());
+    // Few pieces and many: the same items on pools of one and of many threads
+    for threads in [1, 3, 64] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let ids: Vec<i64> =
+            pool.install(|| r.par_ways_in(..).map(|w| w.unwrap().id).collect::<Vec<_>>());
+        assert_eq!(ids, SPREAD, "{threads} threads");
+    }
+}
+
+#[test]
+fn parallel_scans_give_damage_as_errors() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_table(TableDefinition::<u64, &[u8]>::new("ways"))
+        .unwrap()
+        .insert(5, [10_u8, 200, 1].as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+    let state = State::open(&state_files).unwrap();
+    let r = state.reader().unwrap();
+    let err = r
+        .par_ways_in(..)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StateStoreError::Damaged(DamageError::Table {
+                table: "ways",
+                key: 5
+            })
+        ),
+        "{err}"
+    );
+    // Outside the damaged block the scan is fine
+    assert_eq!(r.par_ways_in(..2000).count(), 4);
+    assert_eq!(
+        r.par_ways_in(..1280)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[test]

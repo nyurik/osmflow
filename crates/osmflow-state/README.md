@@ -170,8 +170,11 @@ anything, so an import never replaces the files of a running follow. Inside the 
 `Sync` and every lookup takes `&self`, so threads may share one, a sink's `apply` included. The `redb` reads of the
 reader inside `apply` take turns, as `redb` opens a table in a write transaction once; node location lookups do not.
 `Reader::ways_in`, `relations_in`, `tagged_nodes_in` and `relations_with` are specified surface for library users, who
-read a state that is not being updated: the first three scan an ID range, so a pass over everything can be split
-between threads, and the last finds the relations that have members.
+read a state that is not being updated: the first three scan an ID range, and the last finds the relations that have
+members. `par_ways_in`, `par_relations_in` and `par_tagged_nodes_in` scan a range on the threads of the current rayon
+pool, as rayon `ParallelIterator`s that cut the range along the table's blocks and skip empty ID space; collecting
+them gives the items in ID order, as the sequential scans do. Per-thread state, such as `Reader::node_reader`, goes in
+rayon's `map_init`.
 
 `Batch::before` reads the records as the last commit has them, which the batch's transaction does not touch until it
 commits, and the node locations the batch changed as the journal keeps them; nothing is read or copied until a sink

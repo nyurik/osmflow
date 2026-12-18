@@ -5,6 +5,7 @@ use std::ops::{Bound, RangeBounds, RangeInclusive};
 use osmflow::nodes::prelude::*;
 use osmflow::nodes::{PagedReader, PagedStore};
 use osmflow::{Location, MemberType};
+use rayon::iter::ParallelIterator;
 
 use crate::blocks::{Blocks, Codec, ReadSnapshot, Scan, Snapshot};
 use crate::pairs::PairIndex;
@@ -48,6 +49,17 @@ impl Snapshot for Snap<'_> {
         match self {
             Self::Read(t) => t.next_block(table, keys),
             Self::Write(t) => t.next_block(table, keys),
+        }
+    }
+
+    fn last_block(
+        &self,
+        table: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error> {
+        match self {
+            Self::Read(t) => t.last_block(table, keys),
+            Self::Write(t) => t.last_block(table, keys),
         }
     }
 }
@@ -269,6 +281,73 @@ impl Reader<'_> {
         )
     }
 
+    /// The ways with IDs in `range`, as [`ways_in`](Self::ways_in) gives them, read on all threads of the current
+    /// rayon pool: the table's blocks in the range are cut into runs, several for each thread, and threads that finish
+    /// early take more.
+    ///
+    /// The items are in ID order when collected, as rayon's `collect` keeps the order of a sequential scan, and an
+    /// error is one of those the scan met: collecting into a `Result` gives some `Err` and stops early. Threads
+    /// share the snapshot; the reader a sink gets in [`Sink::apply`](crate::Sink::apply) reads its table one thread
+    /// at a time, so only decoding and the caller's work run in parallel there.
+    ///
+    /// Per-thread state, such as a [`node_reader`](Self::node_reader), goes in rayon's `map_init`:
+    ///
+    /// ```no_run
+    /// use osmflow_state::{State, StateStoreError};
+    /// use rayon::prelude::*;
+    ///
+    /// fn way_lengths(state: &State) -> Result<Vec<(i64, usize)>, StateStoreError> {
+    ///     let reader = state.reader()?;
+    ///     reader
+    ///         .par_ways_in(..)
+    ///         .map_init(
+    ///             || (reader.node_reader(), Vec::new()),
+    ///             |(nodes, found), way| {
+    ///                 let way = way?;
+    ///                 nodes.locations(&way.nodes, found)?;
+    ///                 Ok((way.id, found.iter().flatten().count()))
+    ///             },
+    ///         )
+    ///         .collect()
+    /// }
+    /// ```
+    pub fn par_ways_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl ParallelIterator<Item = Result<WayRecord, StateStoreError>> + '_ {
+        par_scan(
+            "ways",
+            WAYS.par_scan(&self.snapshot, ids(range)),
+            WayRecord::decode,
+        )
+    }
+
+    /// The relations with IDs in `range`, as [`relations_in`](Self::relations_in) gives them, read on all threads as
+    /// [`par_ways_in`](Self::par_ways_in) reads ways, in ID order when collected.
+    pub fn par_relations_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl ParallelIterator<Item = Result<RelationRecord, StateStoreError>> + '_ {
+        par_scan(
+            "relations",
+            RELATIONS.par_scan(&self.snapshot, ids(range)),
+            RelationRecord::decode,
+        )
+    }
+
+    /// The tagged nodes with IDs in `range`, as [`tagged_nodes_in`](Self::tagged_nodes_in) gives them, read on all
+    /// threads as [`par_ways_in`](Self::par_ways_in) reads ways, in ID order when collected.
+    pub fn par_tagged_nodes_in(
+        &self,
+        range: impl RangeBounds<i64>,
+    ) -> impl ParallelIterator<Item = Result<NodeRecord, StateStoreError>> + '_ {
+        par_scan(
+            "tagged_nodes",
+            NODES.par_scan(&self.snapshot, ids(range)),
+            NodeRecord::decode,
+        )
+    }
+
     /// The ways through the nodes `nodes`, as (node, way) pairs sorted by node and way, each once.
     ///
     /// # Errors
@@ -344,5 +423,14 @@ fn scan<S: Snapshot, C: Codec<Item = Record>, T>(
     scan: Scan<'_, S, C>,
     decode: fn(&Record) -> Option<T>,
 ) -> impl Iterator<Item = Result<T, StateStoreError>> {
+    scan.map(move |r| decoded(table, &r?, decode))
+}
+
+/// A parallel scan of records as objects, with its errors as the state's.
+fn par_scan<T: Send>(
+    table: &'static str,
+    scan: impl ParallelIterator<Item = Result<Record, StateStoreError>>,
+    decode: fn(&Record) -> Option<T>,
+) -> impl ParallelIterator<Item = Result<T, StateStoreError>> {
     scan.map(move |r| decoded(table, &r?, decode))
 }

@@ -60,6 +60,16 @@ pub(crate) trait Snapshot {
         table: &'static str,
         keys: RangeInclusive<u64>,
     ) -> Result<Option<(u64, Vec<u8>)>, redb::Error>;
+
+    /// The number of the last block of the table with a number in `keys`, if there is one.
+    ///
+    /// # Errors
+    /// If `redb` fails to read.
+    fn last_block(
+        &self,
+        table: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error>;
 }
 
 /// Copies the values of `keys` out of a table.
@@ -74,6 +84,18 @@ fn read(
         }
     }
     Ok(out)
+}
+
+/// The last key of a table in `keys`.
+fn last(
+    table: &impl ReadableTable<u64, &'static [u8]>,
+    keys: RangeInclusive<u64>,
+) -> Result<Option<u64>, redb::Error> {
+    Ok(table
+        .range(keys)?
+        .next_back()
+        .transpose()?
+        .map(|(k, _)| k.value()))
 }
 
 /// The first entry of a table with a key in `keys`.
@@ -108,6 +130,18 @@ impl Snapshot for ReadTransaction {
             Err(e) => Err(e.into()),
         }
     }
+
+    fn last_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error> {
+        match self.open_table(table(name)) {
+            Ok(t) => last(&t, keys),
+            Err(TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// Opens a table for each access, which is what a transaction that also writes can do: it has the table open only
@@ -123,6 +157,14 @@ impl Snapshot for WriteTransaction {
         keys: RangeInclusive<u64>,
     ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
         first(&self.open_table(table(name))?, keys)
+    }
+
+    fn last_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error> {
+        last(&self.open_table(table(name))?, keys)
     }
 }
 
@@ -176,6 +218,14 @@ impl Snapshot for ReadSnapshot {
     ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
         self.table(name)?.map_or(Ok(None), |t| first(&*t, keys))
     }
+
+    fn last_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error> {
+        self.table(name)?.map_or(Ok(None), |t| last(&*t, keys))
+    }
 }
 
 /// A write transaction read while it is being written, as a sink reads the batch it is given. `redb` allows a table
@@ -219,6 +269,14 @@ impl Snapshot for WriteSnapshot<'_> {
     ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
         self.with(name, |t| first(t, keys))
     }
+
+    fn last_block(
+        &self,
+        name: &'static str,
+        keys: RangeInclusive<u64>,
+    ) -> Result<Option<u64>, redb::Error> {
+        self.with(name, |t| last(t, keys))
+    }
 }
 
 /// `ids` sorted without repeats, and the numbers of the blocks they fall in.
@@ -229,6 +287,9 @@ fn sorted_with_blocks(mut ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
     blocks.dedup();
     (ids, blocks)
 }
+
+/// Runs of blocks a parallel scan makes for each thread, so that threads with cheap runs take more.
+const PIECES_PER_THREAD: usize = 8;
 
 /// A table of blocks, with the items `C` codes.
 pub(crate) struct Blocks<C> {
@@ -321,6 +382,60 @@ impl<C: Codec> Blocks<C> {
             ids,
             items: Vec::new().into_iter(),
         }
+    }
+
+    /// The items with IDs in `ids`, as [`scan`](Self::scan) has them, read on all threads of the current rayon pool.
+    ///
+    /// The blocks from the first to the last the table has in `ids` are cut into [`PIECES_PER_THREAD`] runs of
+    /// consecutive blocks per thread, so empty key space costs two lookups and threads that finish early take more
+    /// runs. The runs are in key order, so a collect keeps ID order.
+    pub(crate) fn par_scan<'a, S: Snapshot + Sync>(
+        &self,
+        snapshot: &'a S,
+        ids: RangeInclusive<u64>,
+    ) -> impl ParallelIterator<Item = Result<C::Item, StateStoreError>> + 'a
+    where
+        C::Item: Send + 'a,
+    {
+        let name = self.name;
+        let runs = if ids.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.runs(snapshot, &ids)
+        };
+        let (runs, error) = match runs {
+            Ok(runs) => (runs, None),
+            Err(e) => (Vec::new(), Some(Err(e))),
+        };
+        runs.into_par_iter()
+            .flat_map_iter(move |blocks| {
+                let (first, last) = (*blocks.start() * BLOCK, *blocks.end() * BLOCK + (BLOCK - 1));
+                let ids = (*ids.start()).max(first)..=(*ids.end()).min(last);
+                Self::new(name).scan(snapshot, ids)
+            })
+            .chain(error.into_par_iter())
+    }
+
+    /// Runs of consecutive block numbers that cover the blocks the table has in `ids`, in order.
+    fn runs(
+        &self,
+        snapshot: &impl Snapshot,
+        ids: &RangeInclusive<u64>,
+    ) -> Result<Vec<RangeInclusive<u64>>, StateStoreError> {
+        let keys = *ids.start() / BLOCK..=*ids.end() / BLOCK;
+        let Some((first, _)) = snapshot.next_block(self.name, keys.clone())? else {
+            return Ok(Vec::new());
+        };
+        let last = snapshot
+            .last_block(self.name, first..=*keys.end())?
+            .unwrap_or(first);
+        let total = last - first + 1;
+        let wanted = rayon::current_num_threads().saturating_mul(PIECES_PER_THREAD);
+        let step = total.div_ceil(u64::try_from(wanted).unwrap_or(u64::MAX).max(1));
+        Ok((first..=last)
+            .step_by(usize::try_from(step).unwrap_or(usize::MAX))
+            .map(|start| start..=last.min(start.saturating_add(step - 1)))
+            .collect())
     }
 
     /// Writes `puts`, which are sorted by ID, over the items with their IDs or as new ones, and removes the items
