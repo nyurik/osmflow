@@ -4,6 +4,7 @@
 use osmflow::varint;
 
 /// Bytes being read from the front.
+#[derive(Clone)]
 pub(crate) struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -51,6 +52,11 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn string(&mut self) -> Option<String> {
-        String::from_utf8(self.bytes()?.to_vec()).ok()
+        self.str().map(str::to_owned)
+    }
+
+    /// A length-prefixed string, borrowed.
+    pub(crate) fn str(&mut self) -> Option<&'a str> {
+        str::from_utf8(self.bytes()?).ok()
     }
 }

@@ -45,15 +45,6 @@ pub struct Locator<R> {
     reader: R,
 }
 
-/// A location as a geo-types coordinate in degrees.
-#[cfg(feature = "geometry")]
-pub(crate) fn coord(loc: Location) -> Coord<f64> {
-    Coord {
-        x: loc.lon_degrees(),
-        y: loc.lat_degrees(),
-    }
-}
-
 impl<R: NodeReader> Locator<R> {
     /// Looks up locations with `reader`, which a store's [`NodeRead::reader`] makes.
     pub fn new(reader: R) -> Self {
@@ -92,7 +83,7 @@ impl<R: NodeReader> Locator<R> {
                 .collect(),
             None => way
                 .refs()
-                .map(|id| self.located(id).map(coord))
+                .map(|id| self.located(id).map(Coord::from))
                 .collect::<Result<_, _>>()?,
         };
         if coords.len() < 2 {

@@ -1355,6 +1355,7 @@ version = "0.3.1"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",
+ "geo-types",
  "osmflow",
  "osmflow-testkit",
  "rayon",

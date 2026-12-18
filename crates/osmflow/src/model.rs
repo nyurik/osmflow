@@ -52,6 +52,19 @@ impl Location {
     }
 }
 
+/// A location as a geo-types coordinate in degrees: longitude is `x`, latitude `y`, each as [`Location::lon_degrees`] and
+/// [`Location::lat_degrees`] give it, exact to the stored 1e-7 degree. [`Locator::line_string`](crate::Locator::line_string)
+/// builds its lines of these.
+#[cfg(feature = "geometry")]
+impl From<Location> for geo_types::Coord<f64> {
+    fn from(location: Location) -> Self {
+        Self {
+            x: location.lon_degrees(),
+            y: location.lat_degrees(),
+        }
+    }
+}
+
 /// The type of a relation member. It converts to a `&'static str` as osmChange files name it, as an element and as
 /// a member's `type`: `node`, `way` or `relation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr)]

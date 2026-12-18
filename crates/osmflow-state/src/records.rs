@@ -268,9 +268,17 @@ pub(crate) fn member_key(kind: MemberType, id: u64) -> u64 {
 
 /// The details of an object, read from the cursor.
 fn details(c: &mut Cursor<'_>) -> Option<Details> {
-    let tags = (0..c.count()?)
-        .map(|_| Some((c.string()?, c.string()?)))
-        .collect::<Option<_>>()?;
+    let tags = RecordTags::read(c, true)?
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    Some(Details {
+        tags,
+        meta: meta(c)?,
+    })
+}
+
+/// The metadata of an object, read from the cursor.
+fn meta(c: &mut Cursor<'_>) -> Option<Meta> {
     let present = c.byte()?;
     let has = |i: u8| present & (1 << i) != 0;
     let mut meta = Meta::default();
@@ -289,7 +297,61 @@ fn details(c: &mut Cursor<'_>) -> Option<Details> {
     if has(4) {
         meta.user = Some(Arc::from(c.string()?));
     }
-    Some(Details { tags, meta })
+    Some(meta)
+}
+
+/// The tags of a record, borrowed from its payload and read as the iterator goes, without allocating. What the
+/// predicate of [`Reader::ways_in_where`](crate::Reader::ways_in_where) and its relatives is given.
+///
+/// The tags come in the order the object has them. A state that keeps no tags (see
+/// [`Reader::tags`](crate::Reader::tags)) has none to give: the iterator is empty and [`get`](Self::get) finds nothing.
+/// The predicate only sees the tags of records that are well-formed throughout: a damaged record is an error whatever
+/// the predicate would say, and never reaches it.
+///
+/// ```
+/// use osmflow_state::RecordTags;
+///
+/// fn is_open_road(tags: RecordTags<'_>) -> bool {
+///     tags.get("highway").is_some() && tags.get("access") != Some("no")
+/// }
+/// ```
+#[derive(Clone)]
+pub struct RecordTags<'a> {
+    c: Cursor<'a>,
+    left: usize,
+}
+
+impl<'a> RecordTags<'a> {
+    /// The tags at `c`, if `present`: their number, then each as key and value. `c` is left after them. None if they
+    /// are damaged, so the tags given out can all be read.
+    fn read(c: &mut Cursor<'a>, present: bool) -> Option<Self> {
+        let left = if present { c.count()? } else { 0 };
+        let tags = Self { c: c.clone(), left };
+        for _ in 0..left {
+            c.str()?;
+            c.str()?;
+        }
+        Some(tags)
+    }
+
+    /// The value of the first tag with `key`, if the object has one.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.clone().find(|&(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
+impl<'a> Iterator for RecordTags<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        Some((self.c.str()?, self.c.str()?))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
 
 /// The details a record's flags say it has, if it does; an error if they are damaged.
@@ -301,21 +363,71 @@ fn optional_details(flags: u8, c: &mut Cursor<'_>) -> Result<Option<Details>, Da
 }
 
 /// A payload that cannot be read.
-struct Damaged;
+pub(crate) struct Damaged;
+
+/// A way's payload, checked throughout and not yet unpacked.
+struct WayParts<'a> {
+    flags: u8,
+    nodes: &'a [u8],
+    tags: RecordTags<'a>,
+    meta: Option<Meta>,
+}
+
+impl<'a> WayParts<'a> {
+    /// Checks the whole payload without allocating, but for a user name; none if it is damaged.
+    fn read(payload: &'a [u8]) -> Option<Self> {
+        let mut c = Cursor::new(payload);
+        let flags = c.byte()?;
+        let nodes = c.bytes()?;
+        let mut steps = Cursor::new(nodes);
+        while !steps.is_empty() {
+            steps.varint()?;
+        }
+        let present = flags & DETAILS != 0;
+        let tags = RecordTags::read(&mut c, present)?;
+        let meta = if present { Some(meta(&mut c)?) } else { None };
+        c.is_empty().then_some(Self {
+            flags,
+            nodes,
+            tags,
+            meta,
+        })
+    }
+
+    fn into_way(self, id: u64) -> Option<WayRecord> {
+        Some(WayRecord {
+            id: id.cast_signed(),
+            nodes: unpack_ids(self.nodes)?,
+            area: self.flags & AREA != 0,
+            details: self.meta.map(|meta| Details {
+                tags: self
+                    .tags
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+                meta,
+            }),
+        })
+    }
+}
 
 impl WayRecord {
     /// The way of a record; none if its payload is damaged.
     pub(crate) fn decode(r: &Record) -> Option<Self> {
-        let mut c = Cursor::new(&r.payload);
-        let flags = c.byte()?;
-        let nodes = unpack_ids(c.bytes()?)?;
-        let details = optional_details(flags, &mut c).ok()?;
-        c.is_empty().then_some(Self {
-            id: r.id.cast_signed(),
-            nodes,
-            area: flags & AREA != 0,
-            details,
-        })
+        WayParts::read(&r.payload)?.into_way(r.id)
+    }
+
+    /// The way of a record if `keep` accepts its tags; none if not. The payload is checked first, so `keep` sees
+    /// the tags of well-formed records only and a damaged one is an error whatever it would say; the nodes and tag
+    /// strings of a way it turns down are never unpacked.
+    pub(crate) fn decode_where(
+        r: &Record,
+        keep: impl FnOnce(RecordTags<'_>) -> bool,
+    ) -> Result<Option<Self>, Damaged> {
+        let parts = WayParts::read(&r.payload).ok_or(Damaged)?;
+        if !keep(parts.tags.clone()) {
+            return Ok(None);
+        }
+        parts.into_way(r.id).map(Some).ok_or(Damaged)
     }
 }
 
@@ -476,5 +588,97 @@ mod tests {
             payload: vec![0, 1, 3, 0, 0],
         };
         assert!(RelationRecord::decode(&rel).is_none(), "no type 3");
+    }
+
+    /// What `decode` and `decode_where` make of a payload, for both answers of `keep`.
+    fn assert_agree(payload: &[u8], case: &str) {
+        let r = Record {
+            id: 7,
+            payload: payload.to_vec(),
+        };
+        let decoded = WayRecord::decode(&r);
+        for keep in [true, false] {
+            let filtered = WayRecord::decode_where(&r, |_| keep);
+            assert_eq!(filtered.is_ok(), decoded.is_some(), "{case}, keep {keep}");
+            if keep {
+                assert_eq!(filtered.ok().flatten(), decoded, "{case}");
+            }
+        }
+    }
+
+    fn way_payloads() -> Vec<Vec<u8>> {
+        let meta = Meta {
+            version: Some(3),
+            timestamp: Some(Timestamp::from_secs(1_600_000_000)),
+            changeset: Some(-5),
+            uid: Some(42),
+            user: Some(Arc::from("ünï")),
+        };
+        let tags = [("highway", "path"), ("name", "")];
+        let none = None::<(Empty<(&str, &str)>, &Meta)>;
+        vec![
+            way_payload(false, [5, 3, 9].into_iter(), none.clone()),
+            way_payload(
+                true,
+                [5, 3, 9].into_iter(),
+                Some((tags.iter().copied(), &Meta::default())),
+            ),
+            way_payload(
+                false,
+                [1, 1_000_000, -4].into_iter(),
+                Some((tags.iter().copied(), &meta)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn filtered_and_plain_decoding_agree_on_every_prefix_and_byte_change() {
+        for good in way_payloads() {
+            assert!(
+                WayRecord::decode(&Record {
+                    id: 7,
+                    payload: good.clone()
+                })
+                .is_some()
+            );
+            assert_agree(&good, "good");
+            for end in 0..good.len() {
+                assert_agree(&good[..end], &format!("prefix {end}"));
+            }
+            for at in 0..good.len() {
+                for value in 0..=u8::MAX {
+                    let mut bad = good.clone();
+                    bad[at] = value;
+                    assert_agree(&bad, &format!("byte {at} = {value}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_predicate_is_only_given_the_tags_of_a_record_that_is_whole() {
+        let big = |v: i64| {
+            let mut out = Vec::new();
+            varint::write(&mut out, varint::zigzag(v));
+            out
+        };
+        let with_meta =
+            |present: u8, value: Vec<u8>| [vec![DETAILS, 0, 0, present], value].concat();
+        for (case, payload) in [
+            ("tag count beyond the bytes", vec![DETAILS, 0, 9, 1, b'a']),
+            (
+                "a tag that is not UTF-8",
+                vec![DETAILS, 0, 1, 1, 0xff, 0, 0],
+            ),
+            ("version beyond i32", with_meta(1, big(1 << 33))),
+            ("uid beyond i32", with_meta(8, big(1 << 33))),
+        ] {
+            let r = Record { id: 7, payload };
+            assert!(
+                WayRecord::decode_where(&r, |_| panic!("{case}: the predicate ran")).is_err(),
+                "{case}"
+            );
+            assert_eq!(WayRecord::decode(&r), None, "{case}");
+        }
     }
 }

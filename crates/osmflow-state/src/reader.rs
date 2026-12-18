@@ -2,15 +2,17 @@
 
 use std::ops::{Bound, RangeBounds, RangeInclusive};
 
+use geo_types::{Coord, LineString};
 use osmflow::nodes::prelude::*;
 use osmflow::nodes::{PagedReader, PagedStore};
-use osmflow::{Location, MemberType};
+use osmflow::{GeometryError, Location, MemberType};
 use rayon::iter::ParallelIterator;
 
 use crate::blocks::{Blocks, Codec, ReadSnapshot, Scan, Snapshot};
 use crate::pairs::PairIndex;
 use crate::records::{
-    NodeRecord, Record, Records, RelationRecord, WayRecord, kind_number, kind_of_key, member_key,
+    Damaged, NodeRecord, Record, RecordTags, Records, RelationRecord, WayRecord, kind_number,
+    kind_of_key, member_key,
 };
 use crate::update::Moved;
 use crate::{DamageError, StateStoreError};
@@ -119,6 +121,16 @@ impl LocationReader<'_> {
         undone(self.undo, id).map_or_else(|| self.reader.get(id), |m| m.old)
     }
 
+    /// The coordinates of the nodes `ids`, or the first without a location.
+    fn coords(&mut self, ids: &[i64]) -> Result<Vec<Coord<f64>>, GeometryError> {
+        // Not a `collect` of a `Result`, which cannot reserve the room
+        let mut coords = Vec::with_capacity(ids.len());
+        for &id in ids {
+            coords.push(self.get(id).ok_or(GeometryError::MissingNode(id))?.into());
+        }
+        Ok(coords)
+    }
+
     /// Replaces the contents of `found` with the locations of the nodes `ids`, in the same order: none for a node that
     /// is not in the file.
     ///
@@ -133,6 +145,47 @@ impl LocationReader<'_> {
         found.clear();
         found.extend(ids.iter().map(|&id| self.get(id)));
         Ok(self.store.check()?)
+    }
+
+    /// The line through the nodes `ids`, as a way's [`nodes`](WayRecord::nodes) go: their locations in order, in
+    /// degrees, as [`Locator::line_string`](osmflow::Locator::line_string) gives them for a PBF way. The locations
+    /// are the reader's, as [`locations`](Self::locations) has them.
+    ///
+    /// The outer result is the state's: a page of the node file that cannot be decoded is an error whatever the way,
+    /// as in [`locations`](Self::locations). The inner one is the way's: [`GeometryError::MissingNode`] names the
+    /// first node that has no location, as when the way leaves an extract (the nodes after it are not read, so, unlike
+    /// [`locations`](Self::locations), a damaged page only they need is not found), and [`GeometryError::TooFewNodes`] is
+    /// a way of fewer than two nodes. Such a way is one to skip or log, not a reason to stop.
+    ///
+    /// ```no_run
+    /// use osmflow_state::{State, StateStoreError};
+    ///
+    /// fn lengths(state: &State, ways: &[i64]) -> Result<Vec<usize>, StateStoreError> {
+    ///     let reader = state.reader()?;
+    ///     let mut nodes = reader.node_reader();
+    ///     let mut lengths = Vec::new();
+    ///     for way in reader.ways(ways)? {
+    ///         if let Ok(line) = nodes.line_string(&way.nodes)? {
+    ///             lengths.push(line.0.len());
+    ///         }
+    ///     }
+    ///     Ok(lengths)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// [`StateStoreError::Nodes`] as [`locations`](Self::locations) gives it; the way's own failures are in the
+    /// inner result.
+    pub fn line_string(
+        &mut self,
+        ids: &[i64],
+    ) -> Result<Result<LineString<f64>, GeometryError>, StateStoreError> {
+        let coords = self.coords(ids);
+        self.store.check()?;
+        Ok(match coords {
+            Ok(coords) if coords.len() < 2 => Err(GeometryError::TooFewNodes),
+            coords => coords.map(LineString::new),
+        })
     }
 }
 
@@ -220,6 +273,21 @@ impl Reader<'_> {
         )
     }
 
+    /// The ways `ids` that exist and whose tags `keep` accepts, as [`ways_in_where`](Self::ways_in_where) reads them.
+    ///
+    /// # Errors
+    /// If `state.redb` cannot be read, or a way's record is damaged, one `keep` turns down included.
+    pub fn ways_where(
+        &self,
+        ids: &[i64],
+        keep: impl Fn(RecordTags<'_>) -> bool,
+    ) -> Result<Vec<WayRecord>, StateStoreError> {
+        WAYS.lookup(&self.snapshot, keys(ids))?
+            .into_iter()
+            .filter_map(|r| way_where(Ok(r), &keep))
+            .collect()
+    }
+
     /// The relations `ids`, which exist.
     ///
     /// # Errors
@@ -255,6 +323,34 @@ impl Reader<'_> {
             WAYS.scan(&self.snapshot, ids(range)),
             WayRecord::decode,
         )
+    }
+
+    /// The ways with IDs in `range` whose tags `keep` accepts, in ID order, as [`ways_in`](Self::ways_in) reads them.
+    ///
+    /// `keep` looks at each way's [`RecordTags`], borrowed from the stored record, before anything else of it is read: a
+    /// way it turns down costs no node list and no tag strings, which is most of what a scan that keeps a few ways
+    /// would otherwise spend. The ways it accepts are the same as `ways_in` gives. A state that keeps no tags
+    /// ([`tags`](Self::tags)) gives `keep` empty tags. A damaged record is an error item whatever `keep` would say:
+    /// it is checked first, so `keep` sees only the tags of well-formed records.
+    ///
+    /// ```no_run
+    /// use osmflow_state::{State, StateStoreError};
+    ///
+    /// fn road_ids(state: &State) -> Result<Vec<i64>, StateStoreError> {
+    ///     let reader = state.reader()?;
+    ///     reader
+    ///         .ways_in_where(.., |tags| tags.get("highway").is_some())
+    ///         .map(|way| Ok(way?.id))
+    ///         .collect()
+    /// }
+    /// ```
+    pub fn ways_in_where<'a>(
+        &'a self,
+        range: impl RangeBounds<i64>,
+        keep: impl Fn(RecordTags<'_>) -> bool + 'a,
+    ) -> impl Iterator<Item = Result<WayRecord, StateStoreError>> + 'a {
+        WAYS.scan(&self.snapshot, ids(range))
+            .filter_map(move |r| way_where(r, &keep))
     }
 
     /// The relations with IDs in `range`, in ID order, as [`ways_in`](Self::ways_in) reads.
@@ -320,6 +416,30 @@ impl Reader<'_> {
             WAYS.par_scan(&self.snapshot, ids(range)),
             WayRecord::decode,
         )
+    }
+
+    /// The ways [`ways_in_where`](Self::ways_in_where) gives, read on all threads as [`par_ways_in`](Self::par_ways_in)
+    /// reads them, in ID order when collected. `keep` runs on those threads.
+    ///
+    /// ```no_run
+    /// use osmflow_state::{State, StateStoreError};
+    /// use rayon::prelude::*;
+    ///
+    /// fn road_count(state: &State) -> Result<usize, StateStoreError> {
+    ///     let reader = state.reader()?;
+    ///     let roads: Result<Vec<_>, _> = reader
+    ///         .par_ways_in_where(.., |tags| tags.get("highway").is_some())
+    ///         .collect();
+    ///     Ok(roads?.len())
+    /// }
+    /// ```
+    pub fn par_ways_in_where<'a>(
+        &'a self,
+        range: impl RangeBounds<i64>,
+        keep: impl Fn(RecordTags<'_>) -> bool + Sync + Send + 'a,
+    ) -> impl ParallelIterator<Item = Result<WayRecord, StateStoreError>> + 'a {
+        WAYS.par_scan(&self.snapshot, ids(range))
+            .filter_map(move |r| way_where(r, &keep))
     }
 
     /// The relations with IDs in `range`, as [`relations_in`](Self::relations_in) gives them, read on all threads as
@@ -407,6 +527,25 @@ fn decoded<T>(
         }
         .into()
     })
+}
+
+/// The way of a record if `keep` accepts its tags: none if not; an error if the record is damaged.
+fn way_where(
+    record: Result<Record, StateStoreError>,
+    keep: impl FnOnce(RecordTags<'_>) -> bool,
+) -> Option<Result<WayRecord, StateStoreError>> {
+    let record = match record {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    match WayRecord::decode_where(&record, keep) {
+        Ok(way) => way.map(Ok),
+        Err(Damaged) => Some(Err(DamageError::Table {
+            table: "ways",
+            key: record.id,
+        }
+        .into())),
+    }
 }
 
 fn decode_all<T>(

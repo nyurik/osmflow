@@ -176,6 +176,15 @@ pool, as rayon `ParallelIterator`s that cut the range along the table's blocks a
 them gives the items in ID order, as the sequential scans do. Per-thread state, such as `Reader::node_reader`, goes in
 rayon's `map_init`.
 
+`Reader::ways_where`, `ways_in_where` and `par_ways_in_where` read only the ways whose tags a predicate accepts. It gets
+the record's `RecordTags`, borrowed from the stored bytes, before the way's node list and tag strings are decoded, so a
+scan that keeps a few ways skips most of the work. A state that keeps no tags gives the predicate empty tags. A damaged
+record is an error whatever the predicate would say: records are checked first, so it sees only well-formed ones.
+
+`LocationReader::line_string` turns a way's node IDs into a `geo_types::LineString` in degrees, as
+`Locator::line_string` does for PBF ways: a missing node or fewer than two nodes is the way's `GeometryError`, a damaged
+node page the state's error.
+
 `Batch::before` reads the records as the last commit has them, which the batch's transaction does not touch until it
 commits, and the node locations the batch changed as the journal keeps them; nothing is read or copied until a sink
 uses it. `Batch::node_changes`, `way_changes` and `relation_changes` list the changed objects as `Change::Created`,
