@@ -1354,8 +1354,9 @@ fn parallel_scans_give_damage_as_errors() {
         ),
         "{err}"
     );
-    // Outside the damaged block the scan is fine
-    assert_eq!(r.par_ways_in(..2000).count(), 4);
+    // The damaged block (IDs 1280..1536) is one error among the other ways, and below it the scan is fine
+    let (ok, damaged): (Vec<_>, Vec<_>) = r.par_ways_in(..2000).partition(Result::is_ok);
+    assert_eq!((ok.len(), damaged.len()), (3, 1));
     assert_eq!(
         r.par_ways_in(..1280)
             .collect::<Result<Vec<_>, _>>()

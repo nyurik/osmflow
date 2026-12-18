@@ -431,7 +431,7 @@ impl<C: Codec> Blocks<C> {
             .unwrap_or(first);
         let total = last - first + 1;
         let wanted = rayon::current_num_threads().saturating_mul(PIECES_PER_THREAD);
-        let step = total.div_ceil(u64::try_from(wanted).unwrap_or(u64::MAX).max(1));
+        let step = total.div_ceil(u64::try_from(wanted).unwrap_or(u64::MAX));
         Ok((first..=last)
             .step_by(usize::try_from(step).unwrap_or(usize::MAX))
             .map(|start| start..=last.min(start.saturating_add(step - 1)))
