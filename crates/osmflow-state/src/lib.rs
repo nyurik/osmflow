@@ -32,7 +32,9 @@ pub use crate::follow::FollowOpts;
 pub use crate::meta::Position;
 pub use crate::position::{ReplicationStart, replication_start};
 pub use crate::reader::{LocationReader, MemberRelation, NodeWay, Reader};
-pub use crate::records::{Details, MemberRecord, NodeRecord, RelationRecord, WayRecord};
+pub use crate::records::{
+    Details, MemberRecord, NodeRecord, RecordTags, RelationRecord, WayRecord,
+};
 pub use crate::sink::{Applied, Batch, Change, NodeVersion, Sink, WayVersion};
 pub use crate::state::State;
 #[cfg(feature = "signals")]

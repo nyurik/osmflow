@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use geo_types::{LineString, MultiPolygon, Polygon};
+use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -12,7 +12,6 @@ use i_overlay::core::solver::Solver;
 use i_overlay::i_float::int::point::IntPoint;
 
 use crate::Location;
-use crate::resolve::coord;
 
 /// A way that does not end where it starts, with its end nodes.
 #[derive(Clone, Copy)]
@@ -148,6 +147,6 @@ fn closed_ring(contour: Vec<IntPoint<i64>>) -> LineString<f64> {
     contour
         .into_iter()
         .chain(first)
-        .map(|p| coord(Location::new(narrow(p.y), narrow(p.x))))
+        .map(|p| Coord::from(Location::new(narrow(p.y), narrow(p.x))))
         .collect()
 }

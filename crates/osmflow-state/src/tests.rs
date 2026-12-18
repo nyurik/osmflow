@@ -9,10 +9,11 @@ use std::time::Duration;
 use std::{fs, io, thread};
 
 use MemberType::{Node, Relation, Way};
+use geo_types::{Coord, LineString};
 use osmflow::nodes::PagedStore;
 use osmflow::nodes::prelude::*;
 use osmflow::osc::{Fetch, Meta, OscError, Replication};
-use osmflow::{Location, MemberType, PbfError, PbfReader, Select, Timestamp};
+use osmflow::{GeometryError, Location, MemberType, PbfError, PbfReader, Select, Timestamp};
 use osmflow_testkit::scenario::{damage_nodes, diffs, new, old, short_way};
 use osmflow_testkit::{Do, Obj, node, pbf, rel, stream, way};
 use rayon::iter::ParallelIterator as _;
@@ -20,13 +21,15 @@ use redb::{Database, TableDefinition};
 use tempfile::TempDir;
 
 use crate::Change::{Created, Deleted, Modified};
+use crate::blocks::Codec as _;
 use crate::meta::{Journal, Position, write_journal};
+use crate::records::{Record, Records, way_payload};
 use crate::sort::limits_from;
 use crate::state::{SinkHas, sink_has};
 use crate::{
     Applied, Batch, Change, DamageError, Details, FilesError, FollowOpts, ImportOpts, MemberRecord,
-    MemberRelation, NodeVersion, NodeWay, Reader, RelationRecord, ReplicationStart, Sink,
-    SinkCheckError, State, StateBuilder, StateStoreError, Stop, StopReason, UpdateError,
+    MemberRelation, NodeVersion, NodeWay, Reader, RecordTags, RelationRecord, ReplicationStart,
+    Sink, SinkCheckError, State, StateBuilder, StateStoreError, Stop, StopReason, UpdateError,
     UpdateOpts, UpdateStats, WayRecord, WayVersion,
 };
 
@@ -2478,4 +2481,339 @@ fn a_batch_sent_again_has_the_same_changes() {
     assert_eq!(log.tried[..2], [(2, 101..=101), (2, 101..=101)]);
     assert_eq!(lists(&log)[0], lists(&log)[1]);
     assert_eq!(log.recorded[0].1.len(), 2);
+}
+
+/// Whole-degree coordinates of the testkit's nodes as the line has them: longitude first.
+fn xy(lat: i32, lon: i32) -> Coord<f64> {
+    Coord {
+        x: degrees(lat, lon).lon_degrees(),
+        y: degrees(lat, lon).lat_degrees(),
+    }
+}
+
+#[test]
+fn line_strings_are_the_nodes_locations_or_a_ways_failure() {
+    let dir = TempDir::new().unwrap();
+    let objects = [node(1, 10, 20), node(2, 30, 40), node(3, 50, 60)];
+    import(dir.path(), &objects, true);
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let reader = state.reader().unwrap();
+    let mut nodes = reader.node_reader();
+    let line = nodes.line_string(&[3, 1, 2, 1]).unwrap().unwrap();
+    assert_eq!(
+        line.0,
+        [xy(50, 60), xy(10, 20), xy(30, 40), xy(10, 20)],
+        "in the order given"
+    );
+    assert_eq!(line.0[0], Coord { x: 6.0, y: 5.0 });
+    assert_eq!(
+        nodes.line_string(&[1, 99, 2, 98]).unwrap(),
+        Err(GeometryError::MissingNode(99))
+    );
+    assert_eq!(
+        nodes.line_string(&[1, -5]).unwrap(),
+        Err(GeometryError::MissingNode(-5))
+    );
+    assert_eq!(
+        nodes.line_string(&[1]).unwrap(),
+        Err(GeometryError::TooFewNodes)
+    );
+    assert_eq!(
+        nodes.line_string(&[]).unwrap(),
+        Err(GeometryError::TooFewNodes)
+    );
+}
+
+#[test]
+fn a_damaged_page_wins_over_a_missing_node_in_a_line_string() {
+    let dir = TempDir::new().unwrap();
+    let (objects, _) = short_way();
+    import(dir.path(), &objects, true);
+    damage_nodes(&state_dir(dir.path()).join("nodes.cache"));
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let reader = state.reader().unwrap();
+    let err = reader.node_reader().line_string(&[1, 99]).unwrap_err();
+    assert!(matches!(err, StateStoreError::Nodes(_)), "{err}");
+}
+
+#[test]
+fn a_line_string_over_a_damaged_page_is_a_state_error() {
+    let dir = TempDir::new().unwrap();
+    let (objects, _) = short_way();
+    import(dir.path(), &objects, true);
+    damage_nodes(&state_dir(dir.path()).join("nodes.cache"));
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let reader = state.reader().unwrap();
+    let err = reader.node_reader().line_string(&[1, 2]).unwrap_err();
+    assert!(
+        matches!(&err, StateStoreError::Nodes(e) if e.to_string().contains("page 1")),
+        "{err}"
+    );
+}
+
+/// A sink that reads the line of way 11, which has nodes 3, 4, 5 and 3, as the state was before each batch and as it
+/// is after.
+#[derive(Default)]
+struct Lines {
+    applied: Option<Applied>,
+    /// The batch's revision, and the line before and after.
+    lines: Vec<(u64, LineString<f64>, LineString<f64>)>,
+}
+
+impl Sink for Lines {
+    type Error = StateStoreError;
+
+    fn applied(&mut self) -> Result<Option<Applied>, StateStoreError> {
+        Ok(self.applied)
+    }
+
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), StateStoreError> {
+        let line = |reader: &Reader<'_>| {
+            reader
+                .node_reader()
+                .line_string(&[3, 4, 5, 3])
+                .map(Result::unwrap)
+        };
+        self.lines
+            .push((batch.revision, line(batch.before)?, line(batch.reader)?));
+        self.applied = Some(Applied {
+            id: batch.id,
+            revision: batch.revision,
+            sequence: *batch.sequences.end(),
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn a_line_string_in_a_batch_has_the_locations_of_the_reader_it_is_made_on() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let diffs = batch_diffs();
+    let replication = stream(
+        &dir.path().join("diffs"),
+        101,
+        &diffs.each_ref().map(Vec::as_slice),
+    );
+    let mut state = State::open(state_dir(dir.path())).unwrap();
+    let mut sink = Lines::default();
+    for (max_diffs, until) in [(1, 102), (2, 106), (2, 108), (1, 109)] {
+        let opts = UpdateOpts {
+            max_diffs,
+            until: Some(until),
+            ..UpdateOpts::default()
+        };
+        state.update(&replication, &mut sink, &opts).unwrap();
+    }
+    // Node 4 moves from 40 to 44 degrees in revision 5, which is diffs 5 and 6 as one batch: delete and create
+    let moved: Vec<_> = sink
+        .lines
+        .iter()
+        .filter(|(_, before, after)| before != after)
+        .collect();
+    assert!(!moved.is_empty(), "no batch moved node 4");
+    for (revision, before, after) in moved {
+        assert_eq!(before.0[1], xy(40, 40), "revision {revision}");
+        assert_eq!(after.0[1], xy(44, 44), "revision {revision}");
+        assert_eq!((before.0[0], before.0[2]), (xy(30, 30), xy(50, 50)));
+    }
+}
+
+/// Ways in several blocks with and without `highway` tags and details, and one with no tags.
+fn tagged_ways() -> Vec<Obj> {
+    let mut objects = vec![node(1, 1, 1), node(2, 2, 2)];
+    for (n, id) in SPREAD.into_iter().enumerate() {
+        let way = way(id, &[1, 2]);
+        objects.push(match n % 3 {
+            0 => way.tag("highway", "path").tag("name", "a"),
+            1 => way.tag("name", "b").tag("highway", "foot"),
+            _ => way.tag("building", "yes"),
+        });
+    }
+    objects.push(way(20_000_000, &[1, 2]));
+    objects
+}
+
+#[test]
+fn filtered_way_reads_equal_unfiltered_reads_and_a_filter() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &tagged_ways(), true);
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let r = state.reader().unwrap();
+    let highway = |tags: RecordTags<'_>| tags.get("highway").is_some();
+    let ranges = [
+        (i64::MIN, i64::MAX),
+        (0, 300),
+        (256, 511),
+        (255, 256),
+        (257, 257),
+        (512, 69_999),
+        (70_001, 9_000_000),
+        (300, 400),
+        (-5, 2),
+        (5, 4),
+    ];
+    for (lo, hi) in ranges {
+        let expected: Vec<_> = r
+            .ways_in(lo..=hi)
+            .map(Result::unwrap)
+            .filter(|w| {
+                w.details
+                    .as_ref()
+                    .is_some_and(|d| d.tags.iter().any(|(k, _)| k == "highway"))
+            })
+            .collect();
+        assert_eq!(
+            r.ways_in_where(lo..=hi, highway)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected,
+            "sequential {lo}..={hi}"
+        );
+        assert_eq!(
+            r.par_ways_in_where(lo..=hi, highway)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected,
+            "parallel {lo}..={hi}"
+        );
+    }
+    let all: Vec<i64> = r.ways_in(..).map(|w| w.unwrap().id).collect();
+    assert_eq!(all.len(), SPREAD.len() + 1);
+    let roads = r.ways_in_where(.., highway).count();
+    assert_eq!(roads, 8, "counts, so that equal empty reads do not pass");
+    let found = r.ways_where(&all, highway).unwrap();
+    assert_eq!(found.len(), roads);
+    assert_eq!(
+        found,
+        r.ways_in_where(.., highway)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    );
+    assert_eq!(r.ways_where(&[], |_| true).unwrap(), []);
+    assert_eq!(r.ways_where(&all, |_| true).unwrap(), r.ways(&all).unwrap());
+    assert_eq!(r.ways_where(&all, |_| false).unwrap(), []);
+}
+
+#[test]
+fn tags_are_borrowed_in_order_and_empty_without_tags() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &tagged_ways(), true);
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let r = state.reader().unwrap();
+    let seen: Vec<_> = r
+        .ways_in_where(1..=1, |tags| {
+            assert_eq!(tags.get("highway"), Some("path"));
+            assert_eq!(tags.get("highways"), None);
+            assert_eq!(
+                tags.clone().collect::<Vec<_>>(),
+                [("highway", "path"), ("name", "a")]
+            );
+            true
+        })
+        .collect();
+    assert_eq!(seen.len(), 1);
+
+    let without = TempDir::new().unwrap();
+    import(without.path(), &tagged_ways(), false);
+    let state = State::open(state_dir(without.path())).unwrap();
+    let r = state.reader().unwrap();
+    assert!(!r.tags());
+    let all = r.ways_in(..).collect::<Result<Vec<_>, _>>().unwrap();
+    let kept = |keep: fn(RecordTags<'_>) -> bool| {
+        r.par_ways_in_where(.., keep)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(kept(|tags| tags.count() == 0), all, "no tags to see");
+    assert_eq!(kept(|tags| tags.get("highway").is_some()), []);
+}
+
+/// Replaces block 5 of the ways, which holds the IDs 1280 to 1535, with `records`.
+fn put_ways_block(state_files: &Path, records: &[Record]) {
+    let block = Records::encode(records);
+    let db = Database::open(state_files.join("state.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    txn.open_table(TableDefinition::<u64, &[u8]>::new("ways"))
+        .unwrap()
+        .insert(5, block.as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+}
+
+#[test]
+fn of_two_damaged_records_the_first_is_the_error() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    let bad = |id| Record {
+        id,
+        payload: vec![2, 0],
+    };
+    put_ways_block(&state_files, &[bad(1300), bad(1301)]);
+    let state = State::open(&state_files).unwrap();
+    let r = state.reader().unwrap();
+    let first = |e: StateStoreError| {
+        matches!(
+            e,
+            StateStoreError::Damaged(DamageError::Table { key: 1300, .. })
+        )
+    };
+    for keep in [true, false] {
+        let err = r.ways_in_where(.., |_| keep).collect::<Result<Vec<_>, _>>();
+        assert!(first(err.unwrap_err()), "scan, keep {keep}");
+        let err = r.ways_where(&[1301, 1300], |_| keep);
+        assert!(first(err.unwrap_err()), "keyed, keep {keep}");
+    }
+}
+
+#[test]
+fn filtered_way_reads_give_damage_as_errors_whatever_the_filter_says() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    let meta = Meta {
+        version: Some(3),
+        user: Some("bob".into()),
+        ..Meta::default()
+    };
+    let tags = [("highway", "path"), ("name", "a")];
+    let good = way_payload(false, [1, 2].into_iter(), Some((tags.into_iter(), &meta)));
+    let cut = good[..good.len() - 1].to_vec();
+    let mut trailing = good.clone();
+    trailing.push(0);
+    for (case, payload) in [
+        ("metadata cut off", cut),
+        ("trailing bytes", trailing),
+        ("node bytes", vec![2, 1, 0x80, 0, 0]),
+        ("no payload", vec![]),
+        ("tags flagged, none there", vec![2, 0]),
+    ] {
+        put_ways_block(&state_files, &[Record { id: 1300, payload }]);
+        let state = State::open(&state_files).unwrap();
+        let r = state.reader().unwrap();
+        for keep in [true, false] {
+            let damaged = |e: &StateStoreError| {
+                matches!(
+                    e,
+                    StateStoreError::Damaged(DamageError::Table {
+                        table: "ways",
+                        key: 1300
+                    })
+                )
+            };
+            let err = r
+                .ways_in_where(.., |_| keep)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_err();
+            assert!(damaged(&err), "{case}, keep {keep}: {err}");
+            let err = r
+                .par_ways_in_where(.., |_| keep)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_err();
+            assert!(damaged(&err), "{case}, keep {keep}: {err}");
+            let err = r.ways_where(&[1300], |_| keep).unwrap_err();
+            assert!(damaged(&err), "{case}, keep {keep}: {err}");
+        }
+    }
 }

@@ -21,6 +21,7 @@ http = ["osmflow/http"]
 [dependencies]
 crossbeam-channel.workspace = true
 ctrlc = { workspace = true, optional = true }
+geo-types.workspace = true
 osmflow = { workspace = true, features = ["geometry", "osc"] }
 rayon.workspace = true
 redb.workspace = true
