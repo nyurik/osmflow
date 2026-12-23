@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3](https://github.com/nyurik/osmflow/compare/osmflow-state-v0.3.2...osmflow-state-v0.3.3) - 2026-12-23
+
+### Other
+
+- *(state)* read by ID without copying whole blocks ([#97](https://github.com/nyurik/osmflow/pull/97))
+
 ## [0.3.2](https://github.com/nyurik/osmflow/compare/osmflow-state-v0.3.1...osmflow-state-v0.3.2) - 2026-12-18
 
 ### Added
