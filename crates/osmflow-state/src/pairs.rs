@@ -27,16 +27,19 @@ impl Codec for Pairs {
         pair.0
     }
 
-    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Pair>> {
+    fn decode_where(block: u64, bytes: &[u8], wanted: impl Fn(u64) -> bool) -> Option<Vec<Pair>> {
         let mut b = Cursor::new(bytes);
         let mut out = Vec::new();
         let mut key = block.checked_mul(BLOCK)?;
         while !b.is_empty() {
             key = key.checked_add(b.varint()?)?;
+            let wanted = wanted(key);
             let mut id = 0_u64;
             for _ in 0..b.count()? {
                 id = id.checked_add(b.varint()?)?;
-                out.push((key, id));
+                if wanted {
+                    out.push((key, id));
+                }
             }
         }
         Some(out)
@@ -218,6 +221,10 @@ mod tests {
     fn blocks_round_trip() {
         let pairs = [(512, 3), (512, 1_000_000_000), (513, 3), (767, 0)];
         assert_eq!(Pairs::decode(2, &Pairs::encode(&pairs)).unwrap(), pairs);
+        assert_eq!(
+            Pairs::decode_where(2, &Pairs::encode(&pairs), |key| key == 512).as_deref(),
+            Some(&pairs[..2])
+        );
         assert_eq!(Pairs::decode(2, &[0x80]), None);
         assert_eq!(Pairs::decode(2, &[1, 9]), None, "more ids than bytes");
     }

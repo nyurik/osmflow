@@ -1,5 +1,6 @@
 //! The state's behavior, on small files described in `osmflow_testkit`.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -2727,6 +2728,93 @@ fn tags_are_borrowed_in_order_and_empty_without_tags() {
     };
     assert_eq!(kept(|tags| tags.count() == 0), all, "no tags to see");
     assert_eq!(kept(|tags| tags.get("highway").is_some()), []);
+}
+
+#[test]
+fn keyed_reads_give_the_wanted_records_once_in_id_order() {
+    let dir = TempDir::new().unwrap();
+    let mut objects = tagged_ways();
+    for id in SPREAD {
+        objects.push(node(id + 100_000_000, 3, 3).tag("amenity", "cafe"));
+        objects.push(rel(id, &[(Node, 1, "")]).tag("type", "site"));
+    }
+    import(dir.path(), &objects, true);
+    let state = State::open(state_dir(dir.path())).unwrap();
+    let r = state.reader().unwrap();
+    // Out of order and repeated; 3 and 258 are missing from blocks that exist, 100_000 is in a block that does not
+    let asked = [70_001, 256, -1, 3, 2, 258, 256, 100_000, 9_000_000];
+    let found = [2, 256, 70_001, 9_000_000];
+    let ways = r.ways(&asked).unwrap();
+    assert_eq!(ways.iter().map(|w| w.id).collect::<Vec<_>>(), found);
+    let scanned: Vec<_> = r
+        .ways_in(..)
+        .map(Result::unwrap)
+        .filter(|w| found.contains(&w.id))
+        .collect();
+    assert_eq!(ways, scanned);
+    let relations = r.relations(&asked).unwrap();
+    assert_eq!(relations.iter().map(|r| r.id).collect::<Vec<_>>(), found);
+    let nodes = r.tagged_nodes(&asked.map(|id| id + 100_000_000)).unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+        found.map(|id| id + 100_000_000)
+    );
+}
+
+/// A sink whose tag predicate reads the reader it filters ways of.
+#[derive(Default)]
+struct ReadsInPredicate {
+    applied: Option<Applied>,
+    calls: usize,
+    /// Whether the filtered ways were those the predicate accepts, for each reader of each batch.
+    right: Vec<bool>,
+}
+
+impl Sink for ReadsInPredicate {
+    type Error = StateStoreError;
+
+    fn applied(&mut self) -> Result<Option<Applied>, StateStoreError> {
+        Ok(self.applied)
+    }
+
+    fn apply(&mut self, batch: &Batch<'_>) -> Result<(), StateStoreError> {
+        let calls = Cell::new(0);
+        let ids: Vec<i64> = (0..1000).collect();
+        for reader in [batch.reader, batch.before] {
+            let all = reader.ways(&ids)?;
+            let kept = reader.ways_where(&ids, |_| {
+                calls.set(calls.get() + 1);
+                reader.ways(&ids).is_ok_and(|ways| ways == all)
+            })?;
+            self.right.push(kept == all);
+        }
+        self.calls += calls.get();
+        self.applied = Some(Applied {
+            id: batch.id,
+            revision: batch.revision,
+            sequence: *batch.sequences.end(),
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn a_tag_predicate_may_read_the_reader_of_a_batch() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let diffs = batch_diffs();
+    let replication = stream(
+        &dir.path().join("diffs"),
+        101,
+        &diffs.each_ref().map(Vec::as_slice),
+    );
+    let mut state = State::open(state_dir(dir.path())).unwrap();
+    let mut sink = ReadsInPredicate::default();
+    state
+        .update(&replication, &mut sink, &UpdateOpts::default())
+        .unwrap();
+    assert!(sink.calls > 0, "no way was filtered");
+    assert!(sink.right.iter().all(|&right| right));
 }
 
 /// Replaces block 5 of the ways, which holds the IDs 1280 to 1535, with `records`.

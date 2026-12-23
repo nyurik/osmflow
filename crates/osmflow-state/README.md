@@ -176,6 +176,10 @@ pool, as rayon `ParallelIterator`s that cut the range along the table's blocks a
 them gives the items in ID order, as the sequential scans do. Per-thread state, such as `Reader::node_reader`, goes in
 rayon's `map_init`.
 
+Reads by ID (`ways`, `ways_where`, `relations`, `tagged_nodes`, `ways_through` and `relations_with`) go through the
+blocks of 256 IDs one at a time and copy only the records asked for, so the memory they take is that of the result,
+however far apart the IDs are. To read many on several threads, split the IDs: threads can share a `Reader`.
+
 `Reader::ways_where`, `ways_in_where` and `par_ways_in_where` read only the ways whose tags a predicate accepts. It gets
 the record's `RecordTags`, borrowed from the stored bytes, before the way's node list and tag strings are decoded, so a
 scan that keeps a few ways skips most of the work. A state that keeps no tags gives the predicate empty tags. A damaged

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use osmflow::{AreaRules, MemberType};
 use redb::WriteTransaction;
 
-use crate::blocks::Blocks;
+use crate::blocks::{Blocks, WriteSnapshot};
 use crate::pairs::Pair;
 use crate::reader::{MEMBER_RELATIONS, NODE_WAYS, NODES, RELATIONS, WAYS};
 use crate::records::{
@@ -59,8 +59,9 @@ pub(crate) fn write_batch(
     tags: bool,
 ) -> Result<Written, StateStoreError> {
     let rules = AreaRules::default();
+    let old = WriteSnapshot::new(txn);
     let moved_ways: Vec<i64> = NODE_WAYS
-        .lookup(txn, moved.iter().map(|m| m.id))?
+        .lookup(&old, moved.iter().map(|m| m.id))?
         .into_iter()
         .map(|(_, way)| way.cast_signed())
         .filter(|w| !changes.ways().contains_key(w))
@@ -70,18 +71,19 @@ pub(crate) fn write_batch(
 
     // The pairs of the ways and relations before the batch, from their records
     let (mut gone, mut came) = (Vec::new(), Vec::new());
-    for r in WAYS.lookup(txn, keep(changes.ways().keys()))? {
+    for r in WAYS.lookup(&old, keep(changes.ways().keys()))? {
         let way = WayRecord::decode(&r).ok_or(damaged("ways", &r))?;
         gone.extend(way_pairs(way.id, &way.nodes));
     }
     let (mut gone_members, mut came_members) = (Vec::new(), Vec::new());
-    for r in RELATIONS.lookup(txn, keep(changes.relations().keys()))? {
+    for r in RELATIONS.lookup(&old, keep(changes.relations().keys()))? {
         let rel = RelationRecord::decode(&r).ok_or(damaged("relations", &r))?;
         gone_members.extend(member_pairs(
             rel.id.cast_unsigned(),
             rel.members.iter().map(|m| (m.kind, m.id)),
         ));
     }
+    drop(old);
 
     let mut ways = Puts::default();
     for (&id, e) in changes.ways() {
@@ -133,7 +135,7 @@ pub(crate) fn write_batch(
             keep(changes.ways().keys().chain(&moved_ways)).map(|w| member_key(MemberType::Way, w)),
         );
     let moved_relations = MEMBER_RELATIONS
-        .lookup(txn, members)?
+        .lookup(&WriteSnapshot::new(txn), members)?
         .into_iter()
         .map(|(_, rel)| rel.cast_signed())
         .filter(|r| !changes.relations().contains_key(r))

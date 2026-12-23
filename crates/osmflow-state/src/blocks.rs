@@ -34,8 +34,18 @@ pub(crate) trait Codec {
     /// The ID the item belongs to, which says its block.
     fn id(item: &Self::Item) -> u64;
 
-    /// The items of block `block`, from [`encode`](Self::encode); none if `bytes` are damaged.
-    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Self::Item>>;
+    /// The items of block `block`, from [`encode`](Self::encode), whose ID `wanted` accepts; none if `bytes` are
+    /// damaged. The others are stepped over without a copy.
+    fn decode_where(
+        block: u64,
+        bytes: &[u8],
+        wanted: impl Fn(u64) -> bool,
+    ) -> Option<Vec<Self::Item>>;
+
+    /// All items of block `block`, as [`decode_where`](Self::decode_where) reads them.
+    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Self::Item>> {
+        Self::decode_where(block, bytes, |_| true)
+    }
 
     /// A block's items, which are sorted, not empty, and all of the same block.
     fn encode(items: &[Self::Item]) -> Vec<u8>;
@@ -44,12 +54,18 @@ pub(crate) trait Codec {
 /// Entries of tables of blocks, read as they are in a transaction: a read transaction's snapshot, or a write
 /// transaction's with the changes it has made.
 pub(crate) trait Snapshot {
-    /// The values of the blocks `keys`, which are sorted, for those that exist.
+    /// Gives `read` the value of block `key` as `redb` has it, without a copy, if the block exists.
+    ///
+    /// The table may be locked while `read` runs, so it must not read the snapshot, nor run code of the library's user.
     ///
     /// # Errors
     /// If `redb` fails to read.
-    fn blocks(&self, table: &'static str, keys: &[u64])
-    -> Result<Vec<(u64, Vec<u8>)>, redb::Error>;
+    fn with_block(
+        &self,
+        table: &'static str,
+        key: u64,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), redb::Error>;
 
     /// The first block of the table with a number in `keys`, if there is one.
     ///
@@ -72,18 +88,16 @@ pub(crate) trait Snapshot {
     ) -> Result<Option<u64>, redb::Error>;
 }
 
-/// Copies the values of `keys` out of a table.
-fn read(
+/// Gives `read` the value of `key` in a table, if it has one.
+fn with_value(
     table: &impl ReadableTable<u64, &'static [u8]>,
-    keys: &[u64],
-) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
-    let mut out = Vec::with_capacity(keys.len());
-    for &key in keys {
-        if let Some(value) = table.get(key)? {
-            out.push((key, value.value().to_vec()));
-        }
+    key: u64,
+    read: &mut dyn FnMut(&[u8]),
+) -> Result<(), redb::Error> {
+    if let Some(value) = table.get(key)? {
+        read(value.value());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The last key of a table in `keys`.
@@ -111,10 +125,15 @@ fn first(
 }
 
 impl Snapshot for ReadTransaction {
-    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+    fn with_block(
+        &self,
+        name: &'static str,
+        key: u64,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), redb::Error> {
         match self.open_table(table(name)) {
-            Ok(t) => read(&t, keys),
-            Err(TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
+            Ok(t) => with_value(&t, key, read),
+            Err(TableError::TableDoesNotExist(_)) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -141,30 +160,6 @@ impl Snapshot for ReadTransaction {
             Err(TableError::TableDoesNotExist(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
-    }
-}
-
-/// Opens a table for each access, which is what a transaction that also writes can do: it has the table open only
-/// while it writes it.
-impl Snapshot for WriteTransaction {
-    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
-        read(&self.open_table(table(name))?, keys)
-    }
-
-    fn next_block(
-        &self,
-        name: &'static str,
-        keys: RangeInclusive<u64>,
-    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
-        first(&self.open_table(table(name))?, keys)
-    }
-
-    fn last_block(
-        &self,
-        name: &'static str,
-        keys: RangeInclusive<u64>,
-    ) -> Result<Option<u64>, redb::Error> {
-        last(&self.open_table(table(name))?, keys)
     }
 }
 
@@ -206,9 +201,14 @@ impl ReadSnapshot {
 }
 
 impl Snapshot for ReadSnapshot {
-    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+    fn with_block(
+        &self,
+        name: &'static str,
+        key: u64,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), redb::Error> {
         self.table(name)?
-            .map_or_else(|| Ok(Vec::new()), |t| read(&*t, keys))
+            .map_or(Ok(()), |t| with_value(&*t, key, read))
     }
 
     fn next_block(
@@ -230,7 +230,7 @@ impl Snapshot for ReadSnapshot {
 
 /// A write transaction read while it is being written, as a sink reads the batch it is given. `redb` allows a table
 /// to be open once in a write transaction, so the tables are opened on first use, kept, and read one thread at a
-/// time: threads that read the same transaction take turns.
+/// time: threads that read the same transaction take turns, and a table can be written only once this is dropped.
 pub(crate) struct WriteSnapshot<'t> {
     txn: &'t WriteTransaction,
     tables: Mutex<HashMap<&'static str, Table<'t, u64, &'static [u8]>>>,
@@ -258,8 +258,13 @@ impl<'t> WriteSnapshot<'t> {
 }
 
 impl Snapshot for WriteSnapshot<'_> {
-    fn blocks(&self, name: &'static str, keys: &[u64]) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
-        self.with(name, |t| read(t, keys))
+    fn with_block(
+        &self,
+        name: &'static str,
+        key: u64,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), redb::Error> {
+        self.with(name, |t| with_value(t, key, read))
     }
 
     fn next_block(
@@ -279,13 +284,12 @@ impl Snapshot for WriteSnapshot<'_> {
     }
 }
 
-/// `ids` sorted without repeats, and the numbers of the blocks they fall in.
-fn sorted_with_blocks(mut ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+/// `ids` sorted without repeats.
+fn sorted(ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let mut ids: Vec<u64> = ids.into_iter().collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut blocks: Vec<u64> = ids.iter().map(|id| id / BLOCK).collect();
-    blocks.dedup();
-    (ids, blocks)
+    ids
 }
 
 /// Runs of blocks a parallel scan makes for each thread, so that threads with cheap runs take more.
@@ -338,11 +342,16 @@ impl<C: Codec> Blocks<C> {
         }
     }
 
-    fn decode(&self, block: u64, bytes: &[u8]) -> Result<Vec<C::Item>, StateStoreError> {
-        C::decode(block, bytes).ok_or(StateStoreError::from(DamageError::Table {
+    fn damaged(&self, block: u64) -> StateStoreError {
+        DamageError::Table {
             table: self.name,
             key: block,
-        }))
+        }
+        .into()
+    }
+
+    fn decode(&self, block: u64, bytes: &[u8]) -> Result<Vec<C::Item>, StateStoreError> {
+        C::decode(block, bytes).ok_or_else(|| self.damaged(block))
     }
 
     /// The items with these IDs, in any order and with repeats, sorted.
@@ -351,14 +360,30 @@ impl<C: Codec> Blocks<C> {
         snapshot: &impl Snapshot,
         ids: impl IntoIterator<Item = u64>,
     ) -> Result<Vec<C::Item>, StateStoreError> {
-        let (ids, blocks) = sorted_with_blocks(ids.into_iter().collect());
+        self.lookup_map(snapshot, ids, |item| Ok(Some(item)))
+    }
+
+    /// What `map` makes of the items [`lookup`](Self::lookup) gives, without those it makes none of.
+    ///
+    /// Blocks are read one at a time, and only the wanted items are copied out of each: IDs far apart have a block
+    /// each, so together their blocks can be a hundred times the size of the items. `map` runs between the reads of
+    /// blocks, not during one, so it may read the snapshot.
+    pub(crate) fn lookup_map<T>(
+        &self,
+        snapshot: &impl Snapshot,
+        ids: impl IntoIterator<Item = u64>,
+        mut map: impl FnMut(C::Item) -> Result<Option<T>, StateStoreError>,
+    ) -> Result<Vec<T>, StateStoreError> {
         let mut out = Vec::new();
-        for (block, bytes) in snapshot.blocks(self.name, &blocks)? {
-            out.extend(
-                self.decode(block, &bytes)?
-                    .into_iter()
-                    .filter(|item| ids.binary_search(&C::id(item)).is_ok()),
-            );
+        for ids in sorted(ids).chunk_by(|a, b| a / BLOCK == b / BLOCK) {
+            let block = ids[0] / BLOCK;
+            let mut items = Some(Vec::new());
+            snapshot.with_block(self.name, block, &mut |bytes| {
+                items = C::decode_where(block, bytes, |id| ids.binary_search(&id).is_ok());
+            })?;
+            for item in items.ok_or_else(|| self.damaged(block))? {
+                out.extend(map(item)?);
+            }
         }
         Ok(out)
     }
@@ -446,12 +471,9 @@ impl<C: Codec> Blocks<C> {
         puts: &[C::Item],
         deletes: &[u64],
     ) -> Result<(), StateStoreError> {
-        let (ids, blocks) = sorted_with_blocks(
-            puts.iter()
-                .map(C::id)
-                .chain(deletes.iter().copied())
-                .collect(),
-        );
+        let ids = sorted(puts.iter().map(C::id).chain(deletes.iter().copied()));
+        let mut blocks: Vec<u64> = ids.iter().map(|id| id / BLOCK).collect();
+        blocks.dedup();
         self.edit(txn, blocks, |block, items| {
             let replaced = in_block(&ids, |&id| id, block);
             items.retain(|i| replaced.binary_search(&C::id(i)).is_err());

@@ -32,14 +32,15 @@ pub(crate) enum Snap<'a> {
 }
 
 impl Snapshot for Snap<'_> {
-    fn blocks(
+    fn with_block(
         &self,
         table: &'static str,
-        keys: &[u64],
-    ) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+        key: u64,
+        read: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), redb::Error> {
         match self {
-            Self::Read(t) => t.blocks(table, keys),
-            Self::Write(t) => t.blocks(table, keys),
+            Self::Read(t) => t.with_block(table, key, read),
+            Self::Write(t) => t.with_block(table, key, read),
         }
     }
 
@@ -266,11 +267,9 @@ impl Reader<'_> {
     /// # Errors
     /// If `state.redb` cannot be read.
     pub fn ways(&self, ids: &[i64]) -> Result<Vec<WayRecord>, StateStoreError> {
-        decode_all(
-            "ways",
-            &WAYS.lookup(&self.snapshot, keys(ids))?,
-            WayRecord::decode,
-        )
+        WAYS.lookup_map(&self.snapshot, keys(ids), |r| {
+            decoded("ways", &r, WayRecord::decode).map(Some)
+        })
     }
 
     /// The ways `ids` that exist and whose tags `keep` accepts, as [`ways_in_where`](Self::ways_in_where) reads them.
@@ -282,10 +281,9 @@ impl Reader<'_> {
         ids: &[i64],
         keep: impl Fn(RecordTags<'_>) -> bool,
     ) -> Result<Vec<WayRecord>, StateStoreError> {
-        WAYS.lookup(&self.snapshot, keys(ids))?
-            .into_iter()
-            .filter_map(|r| way_where(Ok(r), &keep))
-            .collect()
+        WAYS.lookup_map(&self.snapshot, keys(ids), |r| {
+            way_where(Ok(r), &keep).transpose()
+        })
     }
 
     /// The relations `ids`, which exist.
@@ -293,11 +291,9 @@ impl Reader<'_> {
     /// # Errors
     /// If `state.redb` cannot be read.
     pub fn relations(&self, ids: &[i64]) -> Result<Vec<RelationRecord>, StateStoreError> {
-        decode_all(
-            "relations",
-            &RELATIONS.lookup(&self.snapshot, keys(ids))?,
-            RelationRecord::decode,
-        )
+        RELATIONS.lookup_map(&self.snapshot, keys(ids), |r| {
+            decoded("relations", &r, RelationRecord::decode).map(Some)
+        })
     }
 
     /// The tags and metadata of the nodes `ids` that have tags; none at all when the state does not keep them.
@@ -305,11 +301,9 @@ impl Reader<'_> {
     /// # Errors
     /// If `state.redb` cannot be read.
     pub fn tagged_nodes(&self, ids: &[i64]) -> Result<Vec<NodeRecord>, StateStoreError> {
-        decode_all(
-            "tagged_nodes",
-            &NODES.lookup(&self.snapshot, keys(ids))?,
-            NodeRecord::decode,
-        )
+        NODES.lookup_map(&self.snapshot, keys(ids), |r| {
+            decoded("tagged_nodes", &r, NodeRecord::decode).map(Some)
+        })
     }
 
     /// The ways with IDs in `range`, in ID order, read as the iterator goes: a full scan can be cut into ranges for
@@ -546,14 +540,6 @@ fn way_where(
         }
         .into())),
     }
-}
-
-fn decode_all<T>(
-    table: &'static str,
-    records: &[Record],
-    decode: fn(&Record) -> Option<T>,
-) -> Result<Vec<T>, StateStoreError> {
-    records.iter().map(|r| decoded(table, r, decode)).collect()
 }
 
 /// A scan of records as objects, with its errors as the state's.
