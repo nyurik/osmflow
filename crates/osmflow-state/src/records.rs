@@ -40,16 +40,19 @@ impl Codec for Records {
         record.id
     }
 
-    fn decode(block: u64, bytes: &[u8]) -> Option<Vec<Record>> {
+    fn decode_where(block: u64, bytes: &[u8], wanted: impl Fn(u64) -> bool) -> Option<Vec<Record>> {
         let mut b = Cursor::new(bytes);
         let mut out = Vec::new();
         let mut id = block.checked_mul(BLOCK)?;
         while !b.is_empty() {
             id = id.checked_add(b.varint()?)?;
-            out.push(Record {
-                id,
-                payload: b.bytes()?.to_vec(),
-            });
+            let payload = b.bytes()?;
+            if wanted(id) {
+                out.push(Record {
+                    id,
+                    payload: payload.to_vec(),
+                });
+            }
         }
         Some(out)
     }
@@ -567,6 +570,18 @@ mod tests {
             Records::decode(1, &Records::encode(&records[1..])).as_deref(),
             Some(&records[1..])
         );
+    }
+
+    #[test]
+    fn unwanted_records_are_left_out_but_still_checked() {
+        let records = [3, 7, 9].map(|id| Record {
+            id,
+            payload: vec![1, 2],
+        });
+        let bytes = Records::encode(&records);
+        let seven = |bytes| Records::decode_where(0, bytes, |id| id == 7);
+        assert_eq!(seven(&bytes).as_deref(), Some(&records[1..2]));
+        assert_eq!(seven(&bytes[..bytes.len() - 1]), None, "9 is cut off");
     }
 
     #[test]
