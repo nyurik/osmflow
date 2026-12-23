@@ -214,6 +214,7 @@ mod tests {
     use std::iter;
 
     use super::*;
+    use crate::blocks::ReadSnapshot;
 
     const NODE_WAYS_TEST: PairIndex = PairIndex::new("test_pairs");
 
@@ -303,7 +304,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, keys * 2);
         assert!(ran);
-        let read = db.begin_read().unwrap();
+        let read = ReadSnapshot::new(db.begin_read().unwrap());
         let pairs = NODE_WAYS_TEST
             .lookup(&read, [0, 2_097_151, 2_097_152, keys - 1])
             .unwrap();

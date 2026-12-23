@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
-use std::{fs, io, thread};
+use std::{fs, io, slice, thread};
 
 use MemberType::{Node, Relation, Way};
 use geo_types::{Coord, LineString};
@@ -2817,16 +2817,42 @@ fn a_tag_predicate_may_read_the_reader_of_a_batch() {
     assert!(sink.right.iter().all(|&right| right));
 }
 
-/// Replaces block 5 of the ways, which holds the IDs 1280 to 1535, with `records`.
-fn put_ways_block(state_files: &Path, records: &[Record]) {
+/// Replaces block 5 of `table`, which holds the IDs 1280 to 1535, with `records`.
+fn put_block(state_files: &Path, table: &str, records: &[Record]) {
     let block = Records::encode(records);
     let db = Database::open(state_files.join("state.redb")).unwrap();
     let txn = db.begin_write().unwrap();
-    txn.open_table(TableDefinition::<u64, &[u8]>::new("ways"))
+    txn.open_table(TableDefinition::<u64, &[u8]>::new(table))
         .unwrap()
         .insert(5, block.as_slice())
         .unwrap();
     txn.commit().unwrap();
+}
+
+#[test]
+fn keyed_reads_give_a_damaged_record_as_an_error() {
+    let dir = TempDir::new().unwrap();
+    import(dir.path(), &old(), true);
+    let state_files = state_dir(dir.path());
+    let bad = Record {
+        id: 1300,
+        payload: vec![],
+    };
+    for name in ["ways", "relations", "tagged_nodes"] {
+        put_block(&state_files, name, slice::from_ref(&bad));
+    }
+    let state = State::open(&state_files).unwrap();
+    let r = state.reader().unwrap();
+    for (name, err) in [
+        ("ways", r.ways(&[1300]).unwrap_err()),
+        ("relations", r.relations(&[1300]).unwrap_err()),
+        ("tagged_nodes", r.tagged_nodes(&[1300]).unwrap_err()),
+    ] {
+        assert!(
+            matches!(err, StateStoreError::Damaged(DamageError::Table { table, key: 1300 }) if table == name),
+            "{name}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -2838,7 +2864,7 @@ fn of_two_damaged_records_the_first_is_the_error() {
         id,
         payload: vec![2, 0],
     };
-    put_ways_block(&state_files, &[bad(1300), bad(1301)]);
+    put_block(&state_files, "ways", &[bad(1300), bad(1301)]);
     let state = State::open(&state_files).unwrap();
     let r = state.reader().unwrap();
     let first = |e: StateStoreError| {
@@ -2877,7 +2903,7 @@ fn filtered_way_reads_give_damage_as_errors_whatever_the_filter_says() {
         ("no payload", vec![]),
         ("tags flagged, none there", vec![2, 0]),
     ] {
-        put_ways_block(&state_files, &[Record { id: 1300, payload }]);
+        put_block(&state_files, "ways", &[Record { id: 1300, payload }]);
         let state = State::open(&state_files).unwrap();
         let r = state.reader().unwrap();
         for keep in [true, false] {

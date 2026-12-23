@@ -124,45 +124,6 @@ fn first(
         .map(|(k, v)| (k.value(), v.value().to_vec())))
 }
 
-impl Snapshot for ReadTransaction {
-    fn with_block(
-        &self,
-        name: &'static str,
-        key: u64,
-        read: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), redb::Error> {
-        match self.open_table(table(name)) {
-            Ok(t) => with_value(&t, key, read),
-            Err(TableError::TableDoesNotExist(_)) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn next_block(
-        &self,
-        name: &'static str,
-        keys: RangeInclusive<u64>,
-    ) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
-        match self.open_table(table(name)) {
-            Ok(t) => first(&t, keys),
-            Err(TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn last_block(
-        &self,
-        name: &'static str,
-        keys: RangeInclusive<u64>,
-    ) -> Result<Option<u64>, redb::Error> {
-        match self.open_table(table(name)) {
-            Ok(t) => last(&t, keys),
-            Err(TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
 /// A table of a read transaction, which threads share.
 type Handle = Arc<ReadOnlyTable<u64, &'static [u8]>>;
 
