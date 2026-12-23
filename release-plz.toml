@@ -1,5 +1,4 @@
 [workspace]
-dependencies_update = true
 # Libraries get a tag and a CHANGELOG.md in their directory, but no GitHub release: only the CLI has one, with the
 # binaries. Each library's `repository` points at its directory, so Dependabot PRs show that library's changelog.
 git_release_enable = false
