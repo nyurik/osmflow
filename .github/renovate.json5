@@ -1,0 +1,10 @@
+// Once a week, one pull request with everything `cargo update` changes in Cargo.lock, indirect dependencies included.
+// All other updates, security fixes among them, are Dependabot's: see dependabot.yml
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  enabledManagers: ['cargo'],
+  packageRules: [{ matchPackageNames: ['*'], enabled: false }],
+  vulnerabilityAlerts: { enabled: false },
+  lockFileMaintenance: { enabled: true, schedule: ['before 4am on monday'] },
+  semanticCommits: 'enabled',
+}
