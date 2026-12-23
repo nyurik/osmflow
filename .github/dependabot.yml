@@ -18,10 +18,12 @@ updates:
     directory: '/'
     schedule: { interval: daily, time: '02:00' }
     open-pull-requests-limit: 10
+    # Indirect dependencies too, which by default only get security updates
+    allow:
+      - dependency-type: all
     ignore:
       # osmflow's checked-in generated code must match buffa's runtime: `just update-generated` moves them together
-      - dependency-name: buffa
-      - dependency-name: buffa-build
+      - dependency-name: 'buffa*'
     groups:
       all-cargo-version-updates:
         applies-to: version-updates
