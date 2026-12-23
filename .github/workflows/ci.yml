@@ -138,7 +138,7 @@ jobs:
       # Pull requests from forks get a read-only token, so they only get the job summary
       - if: github.event.pull_request.head.repo.full_name == github.repository
         name: Post summary as a PR comment
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: jscpd
           path: target/jscpd/summary.md
