@@ -61,9 +61,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: just }
       - run: just env-info test
-      - run: just dist 'x86_64-${{ matrix.system }}'
-      - run: just dist 'aarch64-${{ matrix.system }}'
-      - uses: actions/upload-artifact@v7
+      - if: github.event_name != 'pull_request'
+        run: just dist 'x86_64-${{ matrix.system }}'
+      - if: github.event_name != 'pull_request'
+        run: just dist 'aarch64-${{ matrix.system }}'
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
         with:
           name: osmflow-${{ matrix.system }}
           path: target/dist/osmflow-*.*
@@ -104,10 +107,12 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: target/llvm-cov/lcov.info
 
-  # Build the release binaries on every run, kept as its artifacts, which release-plz attaches to an osmflow-cli release.
-  # Run by hand with cli_tag, it builds that tag. `test-build-os` builds those of Windows and macOS.
+  # Build the release binaries on every run except those of pull requests, kept as its artifacts, which release-plz
+  # attaches to an osmflow-cli release. Run by hand with cli_tag, it builds that tag. `test-build-os` builds
+  # those of Windows and macOS.
   build-linux:
     name: Build Linux
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
