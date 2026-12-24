@@ -253,8 +253,10 @@ fn sorted(ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
     ids
 }
 
-/// Runs of blocks a parallel scan makes for each thread, so that threads with cheap runs take more.
-const PIECES_PER_THREAD: usize = 8;
+/// Runs of blocks a parallel scan makes for each thread. The IDs of an extract's objects crowd in parts of the ID
+/// range, so most runs are nearly empty and a few hold the work: small runs share it out. Each run also costs its
+/// caller a `map_init`, such as a node reader with an empty cache, so they are no smaller than that needs.
+const PIECES_PER_THREAD: usize = 128;
 
 /// A table of blocks, with the items `C` codes.
 pub(crate) struct Blocks<C> {
@@ -393,7 +395,9 @@ impl<C: Codec> Blocks<C> {
             Ok(runs) => (runs, None),
             Err(e) => (Vec::new(), Some(Err(e))),
         };
+        // One run per task: a thread cannot take over the runs left in a task another thread has started.
         runs.into_par_iter()
+            .with_max_len(1)
             .flat_map_iter(move |blocks| {
                 let (first, last) = (*blocks.start() * BLOCK, *blocks.end() * BLOCK + (BLOCK - 1));
                 let ids = (*ids.start()).max(first)..=(*ids.end()).min(last);
