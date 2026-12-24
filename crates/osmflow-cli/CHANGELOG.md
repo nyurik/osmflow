@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.6](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.18.5...osmflow-cli-v0.18.6) - 2026-12-24
+
+### Other
+
+- update Cargo.lock dependencies
+- *(state)* parallel scans share out the work of unevenly spread IDs ([#105](https://github.com/nyurik/osmflow/pull/105))
+
 ## [0.18.5](https://github.com/nyurik/osmflow/compare/osmflow-cli-v0.18.4...osmflow-cli-v0.18.5) - 2026-12-23
 
 ### Other
