@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/nyurik/osmflow/compare/osmflow-state-v0.3.3...osmflow-state-v0.3.4) - 2026-12-24
+
+### Other
+
+- *(state)* parallel scans share out the work of unevenly spread IDs ([#105](https://github.com/nyurik/osmflow/pull/105))
+
 ## [0.3.3](https://github.com/nyurik/osmflow/compare/osmflow-state-v0.3.2...osmflow-state-v0.3.3) - 2026-12-23
 
 ### Other
