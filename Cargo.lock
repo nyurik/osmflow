@@ -156,9 +156,9 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "block-buffer"
@@ -192,7 +192,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smoothutf8",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -218,7 +218,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -772,7 +772,7 @@ dependencies = [
  "robust",
  "rstar",
  "sif-itree",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -791,7 +791,7 @@ dependencies = [
  "num-traits",
  "rstar",
  "serde",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -1333,7 +1333,7 @@ dependencies = [
  "rustix 1.1.7",
  "strum",
  "test_each_file",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
  "tracing",
  "ureq",
 ]
@@ -1369,7 +1369,7 @@ dependencies = [
  "rayon",
  "redb",
  "tempfile",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
  "tracing",
 ]
 
@@ -1387,7 +1387,7 @@ dependencies = [
  "rustls-native-certs",
  "strum",
  "tempfile",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
  "tokio-postgres-rustls",
  "tracing",
  "twkb",
@@ -2048,9 +2048,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.7"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "smartstring"
@@ -2216,11 +2216,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.26"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed097e7ea265c0cc610729d5a2542355ca5767d9611d32047dd348bb81eb622"
+checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
 dependencies = [
- "thiserror-impl 2.0.26",
+ "thiserror-impl 2.0.30",
 ]
 
 [[package]]
@@ -2236,13 +2236,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.26"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9123361536d497a5b4cf8fec9ff0206aeeb0279cf109811f238a64a956fa8e16"
+checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.14",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -2436,7 +2437,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d54051685e9204e0fda557f04ca3c7d0be38dbfbf8c98da4bfed157053e6e89f"
 dependencies = [
  "geo-traits",
- "thiserror 2.0.26",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
